@@ -350,7 +350,7 @@ async def _ensure_browser_window() -> dict[str, Any]:
 
 
 async def chrome_new_tab_url(target: str) -> dict[str, Any]:
-    """Ctrl+T → address bar → paste URL → Enter. Never invent Google from junk fragments."""
+    """Open URL in existing Chrome — Chrome DevTools MCP / CDP first, hotkeys last."""
     raw = (target or "").strip()
     if not raw or _is_junk_nav_token(raw):
         return {
@@ -362,8 +362,10 @@ async def chrome_new_tab_url(target: str) -> dict[str, Any]:
 
     url = resolve_site("chrome", raw) or raw
     if not url.startswith("http"):
-        # Only search when the token looks like a real query / site-ish phrase
-        if not _looks_like_search_query(raw):
+        # Unknown brand token → try www.<token>.com then search
+        if re.fullmatch(r"[a-z][a-z0-9-]{2,40}", raw.lower().strip()):
+            url = f"https://www.{raw.lower().strip()}.com"
+        elif not _looks_like_search_query(raw):
             return {
                 "ok": False,
                 "error": "refused_non_site",
@@ -371,8 +373,34 @@ async def chrome_new_tab_url(target: str) -> dict[str, Any]:
                 "speak": "Couldn't tell what to open in the browser.",
                 "action_only": True,
             }
-        url = "https://www.google.com/search?q=" + re.sub(r"\s+", "+", raw.strip())
+        else:
+            url = "https://www.google.com/search?q=" + re.sub(r"\s+", "+", raw.strip())
 
+    # 1) Chrome DevTools MCP / CDP — reliable, no flicker
+    try:
+        from voxoryl.chrome_mcp import open_url_in_chrome
+
+        mcp_out = await asyncio.to_thread(open_url_in_chrome, url)
+        if mcp_out.get("ok"):
+            learn(
+                "chrome",
+                action="new_tab_url",
+                detail=f"mcp {url} via={mcp_out.get('method')}",
+                ok=True,
+            )
+            return {
+                "ok": True,
+                "url": mcp_out.get("url") or url,
+                "method": mcp_out.get("method") or "chrome_devtools_mcp",
+                "mcp": mcp_out,
+                "verified": True,
+                "speak": "",
+                "action_only": True,
+            }
+    except Exception as exc:
+        mcp_out = {"ok": False, "error": str(exc)}
+
+    # 2) Hotkey fallback (existing Chrome window)
     ensured = await _ensure_browser_window()
     if not ensured.get("ok"):
         return {
@@ -380,6 +408,7 @@ async def chrome_new_tab_url(target: str) -> dict[str, Any]:
             "speak": str(ensured.get("speak") or "Couldn't open the browser."),
             "action_only": True,
             "launched": ensured.get("launched"),
+            "mcp": mcp_out,
         }
     steps: list[dict[str, Any]] = []
     steps.append(await asyncio.to_thread(_hotkey, "ctrl", "t"))
@@ -395,20 +424,20 @@ async def chrome_new_tab_url(target: str) -> dict[str, Any]:
 
         want_content = "youtube" in url.lower()
         ready = await wait_after_open(url, timeout_ms=20_000, content=want_content)
-    # Known sites: require ready evidence. Unknown URLs: keys_ok is enough; verified stays honest.
     critical = any(k in url.lower() for k in ("youtube.com", "mail.google.com", "gmail.com"))
     if critical:
         ok = keys_ok and bool(ready.get("ok"))
     else:
         ok = keys_ok
-    learn("chrome", action="new_tab_url", detail=f"{url} ready={ready.get('ok')} ok={ok}", shortcut=["ctrl", "t"], ok=ok)
+    learn("chrome", action="new_tab_url", detail=f"hotkey {url} ready={ready.get('ok')} ok={ok}", shortcut=["ctrl", "t"], ok=ok)
     return {
         "ok": ok,
         "url": ready.get("url") or url,
+        "method": "hotkey",
         "steps": steps,
         "ready": ready,
+        "mcp": mcp_out,
         "verified": bool(ready.get("verified") or ready.get("ok")),
-        # Pure action — stay silent on success (no narrating the URL)
         "speak": ""
         if ok
         else ("Page didn't finish loading." if keys_ok else "Couldn't open that tab."),
@@ -1882,6 +1911,105 @@ async def run_instant_desktop_action(kind: str) -> dict[str, Any]:
     }
 
 
+def _catalog_site_names() -> list[str]:
+    """Site keys from chrome software knowledge (data + seed) — not a code hardcode list."""
+    try:
+        data = load_app("chrome")
+        names = list((data.get("sites") or {}).keys())
+    except Exception:
+        names = []
+    return sorted({n.lower() for n in names if n}, key=len, reverse=True)
+
+
+def mentioned_site_token(message: str) -> str | None:
+    """First catalog site or domain mentioned in the utterance."""
+    lower = (message or "").lower()
+    for name in _catalog_site_names():
+        if re.search(rf"\b{re.escape(name)}\b", lower):
+            if name == "google" and "youtube" in lower:
+                continue
+            return name
+    m = re.search(r"\b([a-z0-9-]+(?:\.[a-z0-9-]+)+\.[a-z]{2,})\b", lower)
+    if m:
+        return m.group(1)
+    m = re.search(r"\b([a-z0-9-]+\.[a-z]{2,})\b", lower)
+    if m:
+        return m.group(1)
+    return _extract_site_token(message)
+
+
+def wants_browser_nav(message: str) -> bool:
+    """Open/visit/go-to a site or new-tab nav — driven by catalog + verbs, not brand ifs."""
+    lower = (message or "").lower()
+    if not lower:
+        return False
+    openish = bool(
+        re.search(
+            r"\b(open|launch|visit|navigate|go\s+to|goto|kholo?|show|bring\s+up)\b",
+            lower,
+        )
+    )
+    new_tabish = bool(re.search(r"\bnew\s+(?:tab|tap|dev|tag)\b", lower))
+    site = mentioned_site_token(message)
+    if site and (openish or new_tabish):
+        return True
+    if new_tabish:
+        return True
+    # "open <token>" where token resolves via catalog / domain / fuzzy site name
+    m = re.search(
+        r"\b(?:open|visit|go\s+to|goto|launch|navigate\s+to)\s+(?:a\s+)?(?:new\s+)?(?:tab\s+(?:for|to|with|of)\s+)?([a-z0-9][\w.-]{1,40})",
+        lower,
+    )
+    if not m:
+        return False
+    token = m.group(1).strip(".,!?")
+    if token in {
+        "the",
+        "a",
+        "an",
+        "my",
+        "this",
+        "that",
+        "new",
+        "tab",
+        "chrome",
+        "browser",
+        "window",
+        "app",
+        "please",
+        "fucking",
+        "fuck",
+    }:
+        return False
+    from voxoryl.windows_ops import detect_app_name
+
+    app = detect_app_name(token)
+    if app and app not in {"chrome", "edge", "firefox"}:
+        return False
+    if resolve_site("chrome", token) or re.match(r"^[a-z0-9.-]+\.[a-z]{2,}$", token):
+        return True
+    # Unknown brand-like token ("flipkart", "myntra") — still a browser open
+    return bool(re.fullmatch(r"[a-z][a-z0-9-]{2,30}", token))
+
+
+def wants_page_act(message: str) -> bool:
+    """On-page shopping / form actions — use screen act, never LLM shrug."""
+    lower = (message or "").lower()
+    return bool(
+        re.search(
+            r"\b("
+            r"add\s+(?:(?:a|an|some|few|the)\s+)?(?:items?|products?|stuff)?\s*(?:to\s+)?(?:(?:the|my)\s+)?(?:cart|card|basket)|"
+            r"add\s+to\s+(?:cart|card|basket)|"
+            r"put\s+(?:it|this|that|them)?\s*in\s+(?:(?:the|my)\s+)?(?:cart|card|basket)|"
+            r"buy\s+(?:this|that|it|these|those|now)|"
+            r"checkout|place\s+order|add\s+to\s+wishlist|"
+            r"cart\s+me|order\s+(?:this|that|it)"
+            r")\b",
+            lower,
+        )
+    )
+
+
 def classify_chrome_intent(message: str) -> str | None:
     """
     Returns: instant_nav | instant_browser | youtube_play | open_profile | new_tab | goto_tab | open_and_nav | nav_here | None
@@ -1905,21 +2033,19 @@ def classify_chrome_intent(message: str) -> str | None:
     wants_yt = _wants_youtube(message)
     wants_play = _wants_play_video(message)
     this_window = _wants_this_window(message)
+    site = mentioned_site_token(message)
 
     # Play Nth video on (assumed) open YouTube — must not fall through to LLM lies
     if wants_play:
         return "youtube_play"
 
     # Plain "open browser" / "open browser and youtube into it" — launch and return.
-    # Do not send these through the play pipeline (profile vision + page-load waits).
     fast_kind = instant_desktop_kind(message)
     if fast_kind == "youtube":
         return "instant_nav"
     if fast_kind == "browser":
         return "instant_browser"
 
-    # Compound YouTube + profile still uses the fuller path when play was not asked
-    # but the utterance is explicitly about a profile (instant_desktop_kind already returned).
     if wants_yt and profileish and not fast_kind:
         return "youtube_play"
     if wants_yt and (chromeish and openish or this_window) and not fast_kind:
@@ -1947,35 +2073,33 @@ def classify_chrome_intent(message: str) -> str | None:
         )
     ) or (
         any(k in lower for k in ("go to ", "switch to ", "goto "))
-        and any(k in lower for k in ("youtube", "gmail", "tab", "already open", "open tab"))
+        and (site or "tab" in lower or "already open" in lower)
     ):
         if wants_yt and wants_play:
             return "youtube_play"
-        if "new tab" in lower or "open a new" in lower:
+        if re.search(r"\bnew\s+(?:tab|tap|dev|tag)\b", lower) or "open a new" in lower:
             return "new_tab"
         if this_window and wants_yt:
             return "nav_here"
         return "goto_tab"
 
-    # open site → new tab (openai, apple, youtube as navigation)
-    if any(k in lower for k in ("open openai", "open chatgpt", "open apple", "open youtube", "open github", "open gmail")):
+    # Catalog/domain/"open <brand>" → new tab in existing Chrome (no brand if-ladder)
+    if wants_browser_nav(message):
         if wants_yt and (wants_play or this_window):
             return "youtube_play"
-        if this_window:
+        if this_window and site:
             return "nav_here"
-        return "new_tab"
-    # "open my personal Gmail" / "open personal gmail" — profile then navigate
-    if "gmail" in lower and any(k in lower for k in ("open", "launch", "go to", "goto", "show")):
-        if any(k in lower for k in ("personal", "my gmail", "my personal")) or _profileish(message):
+        if profileish and site:
+            return "open_and_nav"
+        if chromeish and "and" in lower and openish:
+            if wants_yt:
+                return "youtube_play"
+            if profileish:
+                return "open_profile"
             return "open_and_nav"
         return "new_tab"
-    if re.search(r"\b(open|visit|navigate to)\s+[a-z0-9.-]+\.[a-z]{2,}\b", lower):
-        return "new_tab"
-    if re.search(r"\bnew tab\b", lower):
-        # Blank new tab, or new tab + site token — never junk residuals
-        return "new_tab"
+
     if chromeish and re.search(r"\b(open|go to|visit)\s+\w+", lower) and not profileish:
-        # "open chrome and go to youtube" → full nav pipeline
         if "and" in lower and "chrome" in lower:
             if wants_yt:
                 return "youtube_play"

@@ -123,12 +123,35 @@ async def pipeline_screen_look(message: str) -> dict[str, Any]:
 
 
 async def pipeline_screen_act(message: str) -> dict[str, Any]:
+    import asyncio
+
+    mcp_attempt: dict[str, Any] | None = None
+    # Shopping intents: Chrome DevTools MCP snapshot→click before VL screen act
+    try:
+        from voxoryl.chrome_control import wants_page_act
+        from voxoryl.chrome_mcp import page_act_add_to_cart
+
+        if wants_page_act(message):
+            mcp_attempt = await asyncio.to_thread(page_act_add_to_cart, message)
+            if mcp_attempt.get("ok"):
+                return {
+                    "ok": True,
+                    "pipeline": "screen_act",
+                    "method": "chrome_devtools_mcp",
+                    "speak": "",
+                    "action_only": True,
+                    "result": mcp_attempt,
+                }
+    except Exception as exc:
+        mcp_attempt = {"ok": False, "error": str(exc)}
+
     result = await tool_screen(action="act", goal=message)
     return {
         "ok": bool(result.get("ok")),
         "pipeline": "screen_act",
         "speak": str(result.get("speak") or result.get("error") or "Screen control finished."),
         "result": result,
+        "mcp_attempt": mcp_attempt,
     }
 
 
@@ -1021,41 +1044,12 @@ def match_pipeline(message: str) -> str | None:
     ) and re.search(r"\b(tab|new tab)\b", lower):
         return "windows"
 
-    # Chrome profile / tab / URL — before generic "open chrome" windows path
-    # Require chrome/open/select/click context — bare owner name must NOT open Chrome
-    # Bare "new tab" is Chrome; app-scoped "new tab in notepad" already returned windows above.
+    # Chrome / site / tab — catalog + intent classifier (no brand hardcode ladder)
+    from voxoryl.chrome_control import classify_chrome_intent, wants_browser_nav, wants_page_act
     from voxoryl.config import settings as _settings
 
-    _chrome_profile_phrases = (
-        "chrome profile",
-        "select profile",
-        "who's using chrome",
-        "who is using chrome",
-        "photo profile",
-        "my profile",
-        "personal profile",
-        "open openai",
-        "open chatgpt",
-        "open apple",
-        "open youtube",
-        "go to youtube",
-        "switch to youtube",
-        "goto youtube",
-        "play the first video",
-        "play first video",
-        "play the second video",
-        "play the third video",
-        "play second video",
-        "play third video",
-        "open a youtube",
-        "youtube video",
-        "new tab",
-        "open github",
-        "open gmail",
-        "open my personal gmail",
-        "personal gmail",
-        "open personal gmail",
-    )
+    if classify_chrome_intent(message) or wants_browser_nav(message):
+        return "chrome"
     _owner_tokens = [p for p in _settings.chrome_profile_match_phrases if len(p) > 2]
     _owner_chrome = any(k in lower for k in _owner_tokens) and any(
         k in lower
@@ -1073,27 +1067,7 @@ def match_pipeline(message: str) -> str | None:
             "youtube",
         )
     )
-    if any(k in lower for k in _chrome_profile_phrases) or _owner_chrome or (
-        any(k in lower for k in ("chrome", "google chrome", "browser"))
-        and any(k in lower for k in ("profile", " id", "tab", "openai", "youtube", "apple", "my "))
-    ) or (
-        any(k in lower for k in ("go to ", "switch to ", "goto ", "open "))
-        and any(
-            k in lower
-            for k in (
-                "youtube",
-                "openai",
-                "chatgpt",
-                "apple",
-                "github",
-                "gmail",
-                "instagram",
-                "whatsapp web",
-                "reddit",
-                "notion",
-            )
-        )
-    ) or bool(
+    if _owner_chrome or bool(
         re.search(
             r"(?:play|open|click|start)\s+(?:the\s+)?"
             r"(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|\d{1,2}(?:st|nd|rd|th)?)\s+video",
@@ -1101,6 +1075,9 @@ def match_pipeline(message: str) -> str | None:
         )
     ):
         return "chrome"
+    # Shopping / on-page actions → vision click path, not LLM "I can't"
+    if wants_page_act(message):
+        return "screen_act"
     if any(
         k in lower
         for k in (
@@ -1642,7 +1619,7 @@ def match_pipeline(message: str) -> str | None:
         k in lower for k in ("click", "type", "fill", "control", "use this")
     ):
         return "screen_look"
-    if any(
+    if wants_page_act(message) or any(
         k in lower
         for k in (
             "click",

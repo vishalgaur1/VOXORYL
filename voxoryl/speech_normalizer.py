@@ -109,6 +109,11 @@ _WAKE_ASR_FIXES: tuple[tuple[re.Pattern[str], str], ...] = (
 _CMD_ASR_FIXES: tuple[tuple[re.Pattern[str], str], ...] = (
     # Groq/Whisper very often hears "Voxy" as "Voxi"
     (re.compile(r"\bvoxi\b", re.I), "voxy"),
+    # "new tab" → "new dev" / "new tap" / "new tag"
+    (re.compile(r"\bnew\s+(?:dev|tap|tag)\b", re.I), "new tab"),
+    # "cart" misheard as "card"
+    (re.compile(r"\b(to\s+(?:the\s+|my\s+)?|the\s+|my\s+)card\b", re.I), r"\1cart"),
+    (re.compile(r"\badd\s+(?:few\s+|some\s+|a\s+few\s+)?items?\s+to\s+the\s+card\b", re.I), "add items to the cart"),
     (re.compile(r"\bplayed\s+(this|it|that|the\s+video)\b", re.I), r"play \1"),
     (re.compile(r"\bpaused\s+(this|it|that|the\s+video)\b", re.I), r"pause \1"),
 )

@@ -160,6 +160,9 @@ const WAKE_ASR_FIXES = [
 ];
 const CMD_ASR_FIXES = [
   [/\bvoxi\b/gi, "voxy"],
+  [/\bnew\s+(?:dev|tap|tag)\b/gi, "new tab"],
+  [/\b(to\s+(?:the\s+|my\s+)?|the\s+|my\s+)card\b/gi, "$1cart"],
+  [/\badd\s+(?:few\s+|some\s+|a\s+few\s+)?items?\s+to\s+the\s+card\b/gi, "add items to the cart"],
   [/\bplayed\s+(this|it|that|the\s+video)\b/i, "play $1"],
   [/\bpaused\s+(this|it|that|the\s+video)\b/i, "pause $1"],
 ];

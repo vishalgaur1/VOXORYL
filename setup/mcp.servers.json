@@ -1,6 +1,31 @@
 {
   "servers": [
     {
+      "name": "chrome-devtools",
+      "enabled": true,
+      "transport": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "chrome-devtools-mcp@latest",
+        "--autoConnect",
+        "--no-usage-statistics"
+      ],
+      "tools": [
+        "list_pages",
+        "new_page",
+        "navigate_page",
+        "take_snapshot",
+        "click",
+        "fill",
+        "type_text",
+        "press_key",
+        "evaluate_script",
+        "take_screenshot"
+      ],
+      "note": "Official Chrome DevTools MCP (Google). Prefer --autoConnect to the user's Chrome (enable Remote Debugging at chrome://inspect/#remote-debugging) or --browserUrl=http://127.0.0.1:9222. Voxy also drives the same tools via the chrome-devtools CLI in voxoryl/chrome_mcp.py."
+    },
+    {
       "name": "filesystem",
       "enabled": false,
       "transport": "stdio",
@@ -16,14 +41,6 @@
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-git", "--repository", "D:/VOXORYL"],
       "tools": ["git_status", "git_log", "git_diff"]
-    },
-    {
-      "name": "browser",
-      "enabled": false,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-puppeteer"],
-      "tools": ["puppeteer_navigate", "puppeteer_screenshot", "puppeteer_click", "puppeteer_fill"]
     },
     {
       "name": "custom-http",

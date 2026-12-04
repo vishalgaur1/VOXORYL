@@ -409,10 +409,13 @@ async def route_and_act(message: str, *, force_council: bool = False) -> dict[st
     # Obvious open/launch/navigate — apps start before any router or cloud model.
     if not force_council:
         from voxoryl.chrome_control import (
+            classify_chrome_intent,
             instant_desktop_kind,
             media_transport,
             run_instant_desktop_action,
+            wants_browser_nav,
             wants_media_transport,
+            wants_page_act,
         )
         from voxoryl.windows_ops import detect_app_name, is_open_app_request, open_app
 
@@ -477,6 +480,55 @@ async def route_and_act(message: str, *, force_council: bool = False) -> dict[st
                     "llm_calls": 0,
                     "vl_calls": 0,
                     "tools": [{"tool": "chrome", "result": out}],
+                    "knowledge": None,
+                    "retrieved": [],
+                    "council": None,
+                },
+            )
+
+        # Open any site / new tab — Chrome DevTools MCP path, never LLM "tool broken"
+        if wants_browser_nav(message) or classify_chrome_intent(message):
+            step("chrome_nav_fast")
+            from voxoryl.pipelines import run_pipeline
+
+            with span("chrome_nav"):
+                pipe = await run_pipeline("chrome", message)
+            ok = bool(pipe.get("ok"))
+            return await _finish_turn(
+                message,
+                {
+                    "ok": ok,
+                    "mode": "pipeline",
+                    "pipeline": "chrome",
+                    "speak": "" if ok and pipe.get("action_only") else str(pipe.get("speak") or ""),
+                    "action_only": bool(pipe.get("action_only") and ok),
+                    "llm_calls": 0,
+                    "vl_calls": 0,
+                    "tools": [{"tool": "chrome", "result": pipe}],
+                    "knowledge": None,
+                    "retrieved": [],
+                    "council": None,
+                },
+            )
+
+        if wants_page_act(message):
+            step("page_act_fast")
+            from voxoryl.pipelines import run_pipeline
+
+            with span("page_act"):
+                pipe = await run_pipeline("screen_act", message)
+            ok = bool(pipe.get("ok"))
+            return await _finish_turn(
+                message,
+                {
+                    "ok": ok,
+                    "mode": "pipeline",
+                    "pipeline": "screen_act",
+                    "speak": "" if ok and pipe.get("action_only") else str(pipe.get("speak") or ""),
+                    "action_only": bool(pipe.get("action_only") and ok),
+                    "llm_calls": 0,
+                    "vl_calls": 0,
+                    "tools": [{"tool": "screen", "result": pipe}],
                     "knowledge": None,
                     "retrieved": [],
                     "council": None,
@@ -1351,6 +1403,20 @@ async def _dispatch(name: str, args: dict[str, Any], message: str) -> Any:
     if name == "email":
         return await tool_email(limit=int(args.get("limit") or 8))
     if name == "computer":
+        # LLM often invents open_url — route to Chrome MCP/CDP instead of sandbox startfile
+        _cact = str(args.get("action") or "").lower().strip()
+        if _cact in {"open_url", "open_tab", "navigate", "browse"}:
+            from voxoryl.chrome_control import chrome_new_tab_url
+
+            target = str(
+                args.get("url")
+                or args.get("query")
+                or args.get("path")
+                or args.get("message")
+                or message
+                or ""
+            )
+            return await chrome_new_tab_url(target)
         return await tool_computer(
             action=str(args.get("action") or "list"),
             path=str(args.get("path") or ""),
