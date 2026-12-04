@@ -131,9 +131,30 @@ def speak_system(*, kind: str = "answer") -> str:
     return (base + hard).strip()
 
 
+_BUTLER_OPENER = re.compile(
+    r"^(?:(?:"
+    r"certainly|of course|absolutely|delighted|at your service|"
+    r"i(?:'d| would) be happy to|very good,?\s+sir|on it,?\s+sir|"
+    r"as an ai,?|i will now"
+    r")[,!.]?\s*)+",
+    re.I,
+)
+
+
+def humanize_spoken(text: str) -> str:
+    """Drop butler openers so spoken lines don't sound like a help-desk bot."""
+    out = (text or "").strip()
+    out = _BUTLER_OPENER.sub("", out).strip()
+    out = re.sub(r"\bAs an AI,?\s*", "", out, flags=re.I).strip()
+    if out:
+        out = out[0].upper() + out[1:]
+    return out
+
+
 def finalize_speak(text: str) -> str:
     """Post-process every user-facing speak string."""
     out = chop_reply(text) if is_active() else (text or "")
+    out = humanize_spoken(out)
     # Drop accidental URL narration on pure-action successes
     if re.match(r"^Opening\s+https?://\S+\.?$", (out or "").strip(), flags=re.I):
         return ""

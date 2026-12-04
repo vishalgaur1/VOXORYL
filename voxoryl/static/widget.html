@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>VOXORYL</title>
+  <title>Voxy</title>
   <link rel="icon" href="/assets/favicon.ico" sizes="any" />
   <link rel="icon" type="image/png" sizes="16x16" href="/assets/favicon-16.png" />
   <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32.png" />
@@ -26,7 +26,7 @@
   <div id="bootOverlay" class="boot is-booting" role="status" aria-live="polite" aria-busy="true">
     <div class="boot__stage">
       <p class="boot__kicker">Your AI companion</p>
-      <h1 class="boot__brand">VOXORYL</h1>
+      <h1 class="boot__brand">Voxy</h1>
       <div class="boot__orb" aria-hidden="true">
         <span class="boot__core"></span>
         <span class="boot__ring boot__ring--a"></span>
@@ -37,7 +37,7 @@
         <div id="bootFill" class="boot__fill"></div>
       </div>
       <div id="bootError" class="boot__error" hidden>
-        <p id="bootErrorText">Couldn't reach the Voxoryl server.</p>
+        <p id="bootErrorText">Couldn't reach the Voxy server.</p>
         <button type="button" id="bootRetry" class="boot__retry">Retry</button>
       </div>
     </div>
@@ -60,7 +60,7 @@
           <rect x="10.5" y="0" width="2" height="14" rx="1" fill="#7b7ef0"/>
           <rect x="14" y="5" width="2" height="4" rx="1" fill="#8b6ef0"/>
         </svg>
-        <span class="titlebar__name">VOXORYL</span>
+        <span class="titlebar__name">Voxy</span>
       </div>
       <div id="statusPill" class="status-pill" data-phase="idle" aria-live="polite">
         <span class="status-pill__dot" aria-hidden="true"></span>
@@ -71,7 +71,7 @@
     <section class="hero-copy">
       <p class="hero-copy__kicker">Your AI companion</p>
       <h1 class="hero-copy__brand">
-        <span class="hero-copy__brand-base">VOXOR</span><span class="hero-copy__brand-accent">YL</span>
+        <span class="hero-copy__brand-base">Vox</span><span class="hero-copy__brand-accent">y</span>
       </h1>
       <p class="hero-copy__tagline">Always here. Just say the word.</p>
     </section>
@@ -142,7 +142,7 @@
         </span>
         <span class="quick-action__label">Apps</span>
       </button>
-      <button type="button" id="askQuickBtn" class="quick-action" title="Ask Voxoryl">
+      <button type="button" id="askQuickBtn" class="quick-action" title="Ask Voxy">
         <span class="quick-action__icon" aria-hidden="true">
           <svg width="22" height="22" viewBox="0 0 22 22" fill="none">
             <path d="M11 2.5l1.15 5.1L17 8.5l-4.85 1.9L11 15.5l-1.15-5.1L5 8.5l4.85-1.9L11 2.5z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
@@ -257,7 +257,7 @@
           <label class="device-field" for="micSelect">
             <span class="device-field__label">
               <strong>Microphone</strong>
-              <small>Where Voxoryl listens from</small>
+              <small>Where Voxy listens from</small>
             </span>
             <select id="micSelect" aria-label="Microphone">
               <option value="">System default</option>
@@ -266,7 +266,7 @@
           <label class="device-field" for="speakerSelect">
             <span class="device-field__label">
               <strong>Speaker</strong>
-              <small>Where Voxoryl talks</small>
+              <small>Where Voxy talks</small>
             </span>
             <select id="speakerSelect" aria-label="Speaker">
               <option value="">System default</option>
@@ -399,6 +399,7 @@
   </div>
 
   <script src="/assets/orb.js"></script>
+  <script src="/assets/listen_commit.js"></script>
   <script src="/assets/widget.js"></script>
 </body>
 </html>

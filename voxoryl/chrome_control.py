@@ -23,6 +23,23 @@ from voxoryl.software_knowledge import (
 )
 from voxoryl.windows_ops import focus_window_by_title, open_app
 
+# Optional CDP attach when the user already started Chrome with debugging.
+# Never kill/relaunch Chrome just to enable CDP — that spam-opens windows.
+CHROME_CDP_PORT = 9222
+
+
+def _probe_chrome_cdp(timeout_s: float = 0.4) -> bool:
+    import urllib.request
+
+    try:
+        urllib.request.urlopen(
+            f"http://127.0.0.1:{CHROME_CDP_PORT}/json/version",
+            timeout=timeout_s,
+        )
+        return True
+    except Exception:
+        return False
+
 
 def _hotkey(*keys: str) -> dict[str, Any]:
     try:
@@ -165,9 +182,20 @@ async def open_chrome_with_profile(message: str = "") -> dict[str, Any]:
         extra_args = [f"--profile-directory={directory_meta['directory']}"]
         launch_mode = "profile_directory"
 
+    # Focus existing Chrome first — never spawn a second window if one is already up.
+    focused = await asyncio.to_thread(focus_window_by_title, "Chrome", "Google Chrome", "YouTube")
+    if focused.get("ok") and not extra_args:
+        return {
+            "ok": True,
+            "already_open": True,
+            "focused": focused,
+            "profile": profile,
+            "speak": "",
+            "action_only": True,
+        }
+
     launched = await asyncio.to_thread(open_app, "chrome", extra_args=extra_args or None)
     if not launched.get("ok") and extra_args:
-        # Retry without profile args
         launched = await asyncio.to_thread(open_app, "chrome")
         launch_mode = "plain_fallback"
         directory_meta = None
@@ -298,6 +326,29 @@ def computer_use_gate_ok() -> bool:
         return False
 
 
+async def _ensure_browser_window() -> dict[str, Any]:
+    """Focus Chrome, or launch it when no window exists.
+
+    YouTube / site commands used to send Ctrl+T at whatever was focused (often
+    the Voxoryl window) when Chrome was not already open.
+    """
+    from voxoryl.windows_ops import focus_window_by_title, open_app
+
+    focused = await asyncio.to_thread(focus_window_by_title, "Chrome", "Google Chrome", "YouTube")
+    if focused.get("ok"):
+        return focused
+    launched = await asyncio.to_thread(open_app, "chrome")
+    if not launched.get("ok"):
+        return {
+            "ok": False,
+            "launched": launched,
+            "speak": str(launched.get("speak") or "Couldn't open the browser."),
+        }
+    await asyncio.sleep(0.9)
+    focused = await asyncio.to_thread(focus_window_by_title, "Chrome", "Google Chrome", "YouTube")
+    return {"ok": bool(focused.get("ok") or launched.get("ok")), "launched": launched, "focused": focused}
+
+
 async def chrome_new_tab_url(target: str) -> dict[str, Any]:
     """Ctrl+T → address bar → paste URL → Enter. Never invent Google from junk fragments."""
     raw = (target or "").strip()
@@ -322,7 +373,14 @@ async def chrome_new_tab_url(target: str) -> dict[str, Any]:
             }
         url = "https://www.google.com/search?q=" + re.sub(r"\s+", "+", raw.strip())
 
-    await asyncio.to_thread(focus_window_by_title, "Chrome", "Google Chrome")
+    ensured = await _ensure_browser_window()
+    if not ensured.get("ok"):
+        return {
+            "ok": False,
+            "speak": str(ensured.get("speak") or "Couldn't open the browser."),
+            "action_only": True,
+            "launched": ensured.get("launched"),
+        }
     steps: list[dict[str, Any]] = []
     steps.append(await asyncio.to_thread(_hotkey, "ctrl", "t"))
     await asyncio.sleep(0.28)
@@ -617,51 +675,73 @@ def _extract_site_token(message: str) -> str | None:
 
 
 async def open_youtube(*, new_tab: bool = True, in_existing: bool = False) -> dict[str, Any]:
-    """Navigate to youtube.com — new tab by default, or omnibox in the focused window.
+    """Navigate to youtube.com once in the existing Chrome window when possible.
 
-    Always waits until the page is actually ready (URL/title/document) before returning ok.
+    Open-only success = YouTube title/URL visible. Tile waits belong to play-nth only.
     """
     url = resolve_site("chrome", "youtube") or "https://www.youtube.com"
-    await asyncio.to_thread(focus_window_by_title, "Chrome", "Google Chrome", "YouTube")
-    await asyncio.sleep(0.2)
-    from voxoryl.wait_for import wait_after_open, wait_for_youtube_ready
+    from voxoryl.wait_for import wait_after_open, wait_for_navigation
 
-    if in_existing or not new_tab:
-        steps: list[dict[str, Any]] = []
-        steps.append(await asyncio.to_thread(_hotkey, "ctrl", "l"))
-        await asyncio.sleep(0.12)
-        steps.append(await asyncio.to_thread(_paste, url, enter=True))
-        keys_ok = all(s.get("ok", True) for s in steps)
-        ready = (
-            await wait_after_open(url, timeout_ms=20_000, content=True)
-            if keys_ok
-            else {"ok": False, "error": "keys_failed"}
-        )
-        ok = keys_ok and bool(ready.get("ok"))
-        learn("chrome", action="open_youtube_here", detail=f"{url} ready={ok}", ok=ok)
+    # Already on YouTube? Don't open anything else.
+    try:
+        title = await _foreground_window_title()
+    except Exception:
+        title = ""
+    if "youtube" in (title or "").lower():
+        ready = await wait_for_navigation("youtube.com", timeout_ms=2_500, title_needle="youtube")
+        if ready.get("ok") or "youtube" in (title or "").lower():
+            learn("chrome", action="open_youtube_skip", detail="already_on_youtube", ok=True)
+            return {
+                "ok": True,
+                "url": ready.get("url") or url,
+                "mode": "already_open",
+                "ready": ready,
+                "verified": True,
+                "speak": "",
+                "action_only": True,
+            }
+
+    ensured = await _ensure_browser_window()
+    if not ensured.get("ok"):
         return {
-            "ok": ok,
-            "url": ready.get("url") or url,
-            "mode": "omnibox",
-            "steps": steps,
-            "ready": ready,
-            "verified": bool(ready.get("verified") or ready.get("ok")),
-            "speak": "" if ok else ("YouTube didn't finish loading." if keys_ok else "Couldn't open YouTube."),
+            "ok": False,
+            "url": url,
+            "speak": str(ensured.get("speak") or "Couldn't open the browser."),
             "action_only": True,
+            "verified": False,
         }
-    out = await chrome_new_tab_url("youtube")
-    # chrome_new_tab_url already gates; if content tiles still missing, one more content wait
-    if out.get("ok") and not (out.get("ready") or {}).get("video_tiles"):
-        content = await wait_for_youtube_ready(timeout_ms=15_000)
-        out["ready"] = {**(out.get("ready") or {}), "content": content}
-        if not content.get("ok"):
-            out["ok"] = False
-            out["verified"] = False
-            out["speak"] = "YouTube opened but feed didn't load in time."
-        else:
-            out["verified"] = True
-            out["url"] = content.get("url") or out.get("url")
-    return out
+    await asyncio.sleep(0.15)
+
+    # Always navigate in the focused Chrome window (omnibox) — never Ctrl+T spam.
+    _ = (new_tab, in_existing)  # kept for callers; behavior is one omnibox navigate
+    steps: list[dict[str, Any]] = []
+    steps.append(await asyncio.to_thread(_hotkey, "ctrl", "l"))
+    await asyncio.sleep(0.12)
+    steps.append(await asyncio.to_thread(_paste, url, enter=True))
+    keys_ok = all(s.get("ok", True) for s in steps)
+    # Open-only: URL/title gate — never block on home-feed tiles.
+    ready = (
+        await wait_after_open(url, timeout_ms=14_000, content=False)
+        if keys_ok
+        else {"ok": False, "error": "keys_failed"}
+    )
+    ok = keys_ok and bool(ready.get("ok"))
+    if not ok and keys_ok:
+        t2 = (await _foreground_window_title() or "").lower()
+        if "youtube" in t2:
+            ok = True
+            ready = {**(ready or {}), "ok": True, "soft_title": True, "title": t2}
+    learn("chrome", action="open_youtube_here", detail=f"{url} ready={ok}", ok=ok)
+    return {
+        "ok": ok,
+        "url": ready.get("url") or url,
+        "mode": "omnibox",
+        "steps": steps,
+        "ready": ready,
+        "verified": bool(ready.get("verified") or ready.get("ok") or ok),
+        "speak": "" if ok else ("YouTube didn't finish loading." if keys_ok else "Couldn't open YouTube."),
+        "action_only": True,
+    }
 
 
 _YT_TILE_SELECTORS = (
@@ -854,8 +934,18 @@ def claim_already_playing_allowed(obs: dict[str, Any] | None) -> bool:
 
 async def _click_nth_tile(page: Any, index: int) -> dict[str, Any]:
     """Click 1-based video tile via structured DOM. Prefer observed href/title."""
-    obs = await observe_youtube_page(page)
-    videos = obs.get("videos") or []
+    # Poll until the Nth tile exists — home feed paints asynchronously after readyState.
+    obs: dict[str, Any] = {}
+    videos: list[Any] = []
+    for _ in range(16):
+        obs = await observe_youtube_page(page)
+        videos = obs.get("videos") or []
+        if len(videos) >= index:
+            break
+        try:
+            await page.wait_for_timeout(450)
+        except Exception:
+            await asyncio.sleep(0.45)
     if len(videos) >= index:
         target = videos[index - 1]
         href = str(target.get("href") or "")
@@ -1052,8 +1142,8 @@ async def play_nth_youtube_via_coords(index: int = 1, *, message: str = "") -> d
     from voxoryl.screen_grounding import ground_nth_video
     from voxoryl.wait_for import wait_for_youtube_ready
 
-    # Ready gate: never ground/click until YouTube content is actually visible
-    ready = await wait_for_youtube_ready(timeout_ms=25_000)
+    # Ready gate: wait until enough home-feed tiles exist for this ordinal
+    ready = await wait_for_youtube_ready(timeout_ms=35_000, min_tiles=index)
     if not ready.get("ok"):
         learn("chrome", action="play_nth_youtube", detail=f"n={index} coords_not_ready", ok=False)
         return {
@@ -1071,7 +1161,13 @@ async def play_nth_youtube_via_coords(index: int = 1, *, message: str = "") -> d
 
     before_title = await _foreground_window_title()
     ensure_dpi_aware()
-    grounded = await ground_nth_video(index, allow_vl=True)
+    grounded: dict[str, Any] = {}
+    for attempt in range(1, 4):
+        grounded = await ground_nth_video(index, allow_vl=True)
+        if grounded.get("ok"):
+            break
+        await asyncio.sleep(1.2 * attempt)
+        await wait_for_youtube_ready(timeout_ms=8_000, min_tiles=index)
     if not grounded.get("ok"):
         learn("chrome", action="play_nth_youtube", detail=f"n={index} coords_miss", ok=False)
         return {
@@ -1135,7 +1231,7 @@ async def play_nth_youtube_video(index: int = 1, *, message: str = "") -> dict[s
     """
     index = max(1, min(20, int(index or 1)))
     await asyncio.to_thread(focus_window_by_title, "Chrome", "Google Chrome", "YouTube")
-    await asyncio.sleep(0.15)
+    await asyncio.sleep(0.2)
 
     from voxoryl.wait_for import wait_for_youtube_ready
 
@@ -1145,7 +1241,11 @@ async def play_nth_youtube_video(index: int = 1, *, message: str = "") -> dict[s
 
         async with async_playwright() as p:
             try:
-                browser = await p.chromium.connect_over_cdp("http://127.0.0.1:9222")
+                if not await asyncio.to_thread(_probe_chrome_cdp):
+                    raise RuntimeError("cdp_unavailable")
+                browser = await p.chromium.connect_over_cdp(
+                    f"http://127.0.0.1:{CHROME_CDP_PORT}"
+                )
             except Exception as exc:
                 browser = None
                 cdp_err = str(exc)
@@ -1167,10 +1267,9 @@ async def play_nth_youtube_video(index: int = 1, *, message: str = "") -> dict[s
                             await page.bring_to_front()
                         except Exception:
                             pass
-                    # Event/condition wait for tiles — not blind sleep
-                    ready = await wait_for_youtube_ready(timeout_ms=20_000)
+                    # Wait until the Nth tile can exist — not just document.ready
+                    ready = await wait_for_youtube_ready(timeout_ms=35_000, min_tiles=index)
                     if not ready.get("ok"):
-                        # Honest fail before clicking
                         return {
                             "ok": False,
                             "method": "playwright_cdp",
@@ -1186,11 +1285,13 @@ async def play_nth_youtube_video(index: int = 1, *, message: str = "") -> dict[s
                     try:
                         await page.wait_for_selector(
                             "a#video-title-link, a#video-title, ytd-rich-item-renderer",
-                            timeout=8_000,
+                            timeout=12_000,
                             state="visible",
                         )
+                        # Extra settle so the 2nd/3rd tile is painted, not just the first
+                        await page.wait_for_timeout(600)
                     except Exception:
-                        pass  # ready gate already passed via URL/title/tiles
+                        await page.wait_for_timeout(900)
 
                     # Observe → maybe already on watch (only for pause intents — never for play-nth)
                     obs0 = await observe_youtube_page(page)
@@ -1336,62 +1437,49 @@ async def run_youtube_play_pipeline(message: str) -> dict[str, Any]:
     results: dict[str, Any] = {"steps": []}
     opened: dict[str, Any] | None = None
 
-    # Open Chrome + profile when asked (owner profile phrases = profile, never a Google query)
+    # Open Chrome + profile when asked — focus existing window first (no window spam).
     if profileish or (chromeish and openish and not this_window):
         opened = await open_chrome_with_profile(message)
         results["steps"].append({"open_chrome": opened})
         results["opened"] = opened
-        # Continue even on partial success (window up, picker uncertain)
         from voxoryl.wait_for import wait_for_condition
 
         await wait_for_condition("window_title_contains('Chrome')", timeout_ms=8_000)
 
-    # Only navigate to YouTube if explicitly asked OR we need YT but aren't already there.
-    # "play the second video" with YT already open → skip new-tab/omnibox open.
+    # Navigate to YouTube at most once. Never retry with a new tab/window.
     if wants_yt and (_wants_youtube(message) or profileish or (chromeish and openish) or this_window):
-        in_existing = this_window or bool(opened) or wants_play
-        nav = await open_youtube(new_tab=not in_existing, in_existing=in_existing)
-        if not nav.get("ok") and in_existing:
-            nav = await open_youtube(new_tab=True, in_existing=False)
+        nav = await open_youtube(new_tab=False, in_existing=True)
         results["steps"].append({"open_youtube": nav})
         results["nav"] = nav
-        # open_youtube already waits for ready — fail honestly before play if not ready
         if wants_play and not nav.get("ok"):
-            return {
-                "ok": False,
-                "pipeline": "youtube_play",
-                "speak": str(nav.get("speak") or "YouTube didn't finish loading."),
-                "action_only": True,
-                "nav_ok": False,
-                "play_ok": False,
-                "steps": results["steps"],
-                "nav": nav,
-            }
+            # Soft continue — play path can still click if title shows YouTube
+            title = (await _foreground_window_title() or "").lower()
+            if "youtube" not in title:
+                return {
+                    "ok": False,
+                    "pipeline": "youtube_play",
+                    "speak": str(nav.get("speak") or "YouTube didn't finish loading."),
+                    "action_only": True,
+                    "nav_ok": False,
+                    "play_ok": False,
+                    "steps": results["steps"],
+                    "nav": nav,
+                }
+            results["nav"] = {**(nav or {}), "ok": True, "soft_title": True}
     elif wants_play and not _wants_youtube(message):
-        # Assume YouTube is already the active context — still gate on content ready
-        from voxoryl.wait_for import wait_for_youtube_ready
-
-        ready = await wait_for_youtube_ready(timeout_ms=20_000)
         results["nav"] = {
-            "ok": bool(ready.get("ok")),
+            "ok": True,
             "skipped": True,
             "reason": "play_in_existing_tab",
-            "ready": ready,
         }
-        if not ready.get("ok"):
-            return {
-                "ok": False,
-                "pipeline": "youtube_play",
-                "speak": "YouTube wasn't ready — page/tiles never loaded.",
-                "action_only": True,
-                "nav_ok": False,
-                "play_ok": False,
-                "steps": results.get("steps") or [],
-                "nav": results["nav"],
-            }
 
     play: dict[str, Any] | None = None
     if wants_play:
+        # One settle for feed paint, then click — no Chrome relaunch, no second open.
+        from voxoryl.wait_for import wait_for_youtube_ready as _wait_yt
+
+        pre = await _wait_yt(timeout_ms=18_000, min_tiles=play_index)
+        results["steps"].append({"pre_play_ready": pre})
         play = await play_nth_youtube_video(play_index, message=message)
         results["steps"].append({"play_nth": play})
         results["play"] = play
@@ -1445,9 +1533,114 @@ async def run_youtube_play_pipeline(message: str) -> dict[str, Any]:
     }
 
 
+_WAKE_LEAD = re.compile(r"^(?:(?:hey|okay|ok)\s+)?(?:voxy|voxoryl)[,:]?\s+", re.I)
+_INSTANT_OPEN = re.compile(
+    r"\b(?:open|launch|start|navigate|visit|switch|kholo?)\b|\bgo\s+to\b|\bgoto\b",
+    re.I,
+)
+_EXPLICIT_PROFILE = re.compile(r"\b(?:profile|who'?s using|who is using)\b", re.I)
+_OTHER_DESKTOP_APP = re.compile(
+    r"\b(?:notepad|spotify|vscode|vs code|cursor|whatsapp|calculator|explorer)\b",
+    re.I,
+)
+YOUTUBE_HOME = "https://www.youtube.com/"
+
+
+def _command_text(message: str) -> str:
+    text = (message or "").strip()
+    previous = None
+    while text and previous != text:
+        previous = text
+        text = _WAKE_LEAD.sub("", text).strip()
+    return text.lower()
+
+
+def instant_desktop_kind(message: str) -> str | None:
+    """'browser' or 'youtube' for a plain open/launch/navigate. None for play, profile, or other apps."""
+    lower = _command_text(message)
+    if not lower:
+        return None
+    if _wants_play_video(message) or parse_video_ordinal(message) is not None:
+        return None
+    if _EXPLICIT_PROFILE.search(lower):
+        return None
+    wants_browser = bool(re.search(r"\b(?:browser|chrome|google chrome)\b", lower))
+    wants_yt = "youtube" in lower
+    if _OTHER_DESKTOP_APP.search(lower) and not wants_yt:
+        return None
+    openish = bool(_INSTANT_OPEN.search(lower)) or any(
+        phrase in lower
+        for phrase in (
+            "into it",
+            "in it",
+            "into the browser",
+            "in the browser",
+            "into chrome",
+            "in chrome",
+        )
+    )
+    if wants_yt and (openish or wants_browser):
+        return "youtube"
+    if wants_browser and openish:
+        return "browser"
+    return None
+
+
+async def run_instant_desktop_action(kind: str) -> dict[str, Any]:
+    """Open Chrome / YouTube once. Reuse an existing Chrome window whenever possible."""
+    from voxoryl.windows_ops import open_app as launch_app
+    from voxoryl.wait_for import wait_for_navigation
+
+    url = YOUTUBE_HOME if kind == "youtube" else None
+    focused = await asyncio.to_thread(focus_window_by_title, "Chrome", "Google Chrome", "YouTube")
+    if focused.get("ok") and url:
+        await asyncio.sleep(0.1)
+        await asyncio.to_thread(_hotkey, "ctrl", "l")
+        await asyncio.sleep(0.1)
+        await asyncio.to_thread(_paste, url, enter=True)
+        ready = await wait_for_navigation("youtube.com", timeout_ms=12_000, title_needle="youtube")
+        title = (await _foreground_window_title() or "").lower()
+        ok = bool(ready.get("ok")) or "youtube" in title
+        learn("chrome", action="instant_open", detail=f"omnibox {url} ok={ok}", ok=ok)
+        return {
+            "ok": ok,
+            "url": url,
+            "app": "chrome",
+            "method": "omnibox_existing",
+            "ready": ready,
+            "speak": "" if ok else "Couldn't open YouTube.",
+            "action_only": True,
+            "fast": True,
+            "llm_calls": 0,
+            "vl_calls": 0,
+        }
+
+    launched = await asyncio.to_thread(launch_app, "chrome", extra_args=[url] if url else None)
+    ok = bool(launched.get("ok"))
+    if ok and url:
+        await asyncio.sleep(0.8)
+        await asyncio.to_thread(focus_window_by_title, "Chrome", "Google Chrome", "YouTube")
+        ready = await wait_for_navigation("youtube.com", timeout_ms=10_000, title_needle="youtube")
+        title = (await _foreground_window_title() or "").lower()
+        ok = bool(ready.get("ok")) or "youtube" in title or ok
+    learn("chrome", action="instant_open", detail=url or "browser", ok=ok)
+    return {
+        "ok": ok,
+        "url": url,
+        "app": "chrome",
+        "method": "instant_launch",
+        "launched": launched.get("launched"),
+        "speak": "" if ok else str(launched.get("speak") or "Couldn't open the browser."),
+        "action_only": True,
+        "fast": True,
+        "llm_calls": 0,
+        "vl_calls": 0,
+    }
+
+
 def classify_chrome_intent(message: str) -> str | None:
     """
-    Returns: youtube_play | open_profile | new_tab | goto_tab | open_and_nav | nav_here | None
+    Returns: instant_nav | instant_browser | youtube_play | open_profile | new_tab | goto_tab | open_and_nav | nav_here | None
     """
     lower = (message or "").lower().strip()
     if not lower:
@@ -1473,8 +1666,19 @@ def classify_chrome_intent(message: str) -> str | None:
     if wants_play:
         return "youtube_play"
 
-    # Compound YouTube (+ optional profile) — never stop after blank New Tab
-    if wants_yt and (profileish or (chromeish and openish) or this_window):
+    # Plain "open browser" / "open browser and youtube into it" — launch and return.
+    # Do not send these through the play pipeline (profile vision + page-load waits).
+    fast_kind = instant_desktop_kind(message)
+    if fast_kind == "youtube":
+        return "instant_nav"
+    if fast_kind == "browser":
+        return "instant_browser"
+
+    # Compound YouTube + profile still uses the fuller path when play was not asked
+    # but the utterance is explicitly about a profile (instant_desktop_kind already returned).
+    if wants_yt and profileish and not fast_kind:
+        return "youtube_play"
+    if wants_yt and (chromeish and openish or this_window) and not fast_kind:
         return "youtube_play"
     if wants_yt and wants_play:
         return "youtube_play"
@@ -1559,6 +1763,10 @@ async def tool_chrome(action: str = "auto", message: str = "") -> dict[str, Any]
                     "action": action,
                 }
         action = intent
+
+    if action in {"instant_nav", "instant_browser"}:
+        kind = "youtube" if action == "instant_nav" else "browser"
+        return await run_instant_desktop_action(kind)
 
     if action in {"youtube_play", "open_youtube", "play_first_youtube", "play_nth_youtube", "youtube_play_full"}:
         # Full compound path (open/profile/nav/play as needed)

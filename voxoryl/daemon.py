@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timezone
 from typing import Any
@@ -12,6 +13,14 @@ from voxoryl.memory import memory
 from voxoryl.tools import tool_market_scan, tool_notes
 
 scheduler = AsyncIOScheduler()
+_SCREEN_WATCH_LOCK: asyncio.Lock | None = None
+
+
+def _screen_watch_lock() -> asyncio.Lock:
+    global _SCREEN_WATCH_LOCK
+    if _SCREEN_WATCH_LOCK is None:
+        _SCREEN_WATCH_LOCK = asyncio.Lock()
+    return _SCREEN_WATCH_LOCK
 
 
 def _load_daily() -> dict[str, Any]:
@@ -134,7 +143,16 @@ async def screen_watch_tick() -> dict[str, Any]:
 
     if not settings.screen_watch_enabled or not computer_use_enabled():
         return {"skipped": True, "reason": "screen watch off"}
-    return await refresh_screen_watch()
+    lock = _screen_watch_lock()
+    if lock.locked():
+        return {"skipped": True, "reason": "already running"}
+    async with lock:
+        try:
+            return await asyncio.wait_for(refresh_screen_watch(), timeout=25.0)
+        except asyncio.TimeoutError:
+            return {"ok": False, "error": "screen watch timed out"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
 
 async def screen_watch_active_tick() -> dict[str, Any]:
@@ -146,12 +164,24 @@ async def screen_watch_active_tick() -> dict[str, Any]:
         return {"skipped": True, "reason": "screen watch off"}
     if not control_active():
         return {"skipped": True, "reason": "not controlling"}
-    return await refresh_screen_watch(
-        question=(
-            "Active control watch: active window title, focused field, "
-            "dialogs/modals, and obvious clickable targets. Max 6 bullets."
-        )
-    )
+    lock = _screen_watch_lock()
+    if lock.locked():
+        return {"skipped": True, "reason": "already running"}
+    async with lock:
+        try:
+            return await asyncio.wait_for(
+                refresh_screen_watch(
+                    question=(
+                        "Active control watch: active window title, focused field, "
+                        "dialogs/modals, and obvious clickable targets. Max 6 bullets."
+                    )
+                ),
+                timeout=20.0,
+            )
+        except asyncio.TimeoutError:
+            return {"ok": False, "error": "active screen watch timed out"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
 
 def start_daemon() -> None:
@@ -167,13 +197,25 @@ def start_daemon() -> None:
     scheduler.add_job(sale_watch_tick, "interval", hours=3, id="sale_watch", replace_existing=True)
     scheduler.add_job(_heartbeat, "interval", hours=1, id="heartbeat", replace_existing=True)
     interval = max(20, int(getattr(settings, "screen_watch_interval_sec", 45) or 45))
-    scheduler.add_job(screen_watch_tick, "interval", seconds=interval, id="screen_watch", replace_existing=True)
+    scheduler.add_job(
+        screen_watch_tick,
+        "interval",
+        seconds=interval,
+        id="screen_watch",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=30,
+    )
     scheduler.add_job(
         screen_watch_active_tick,
         "interval",
         seconds=12,
         id="screen_watch_active",
         replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=12,
     )
     scheduler.start()
 

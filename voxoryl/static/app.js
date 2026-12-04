@@ -1,18 +1,18 @@
 const $ = (id) => document.getElementById(id);
 
 const MODE_HINTS = {
-  direct: "Direct — just talk. Voxoryl replies without controlling your PC.",
-  tools: "Tools — Voxoryl can control your PC and apps when needed.",
+  direct: "Direct — just talk. Voxy replies without controlling your PC.",
+  tools: "Tools — Voxy can control your PC and apps when needed.",
   council: "Council — slower multi-step planning with several viewpoints.",
 };
 
 const ASK_HINTS = {
-  direct: "Sends your message to Voxoryl",
-  tools: "Sends your message — Voxoryl may use tools on your PC",
+  direct: "Sends your message to Voxy",
+  tools: "Sends your message — Voxy may use tools on your PC",
   council: "Starts a slower Council deliberation",
 };
 
-const PANEL_STORAGE_KEY = "voxoryl.panelOpen";
+const PANEL_STORAGE_KEY = "Voxy.panelOpen";
 
 function loadPanelPrefs() {
   try {
@@ -145,7 +145,7 @@ async function refreshStatus() {
     }
   } catch {
     el.className = "status-line bad";
-    text.textContent = "Voxoryl API unreachable";
+    text.textContent = "Voxy API unreachable";
   }
 }
 
@@ -250,7 +250,7 @@ $("askBtn").addEventListener("click", async () => {
   if (!message) return;
   const flags = askPayloadFlags();
   $("askBtn").disabled = true;
-  $("askBtn").textContent = flags.force_council ? "Council thinking…" : "Voxoryl thinking…";
+  $("askBtn").textContent = flags.force_council ? "Council thinking…" : "Voxy thinking…";
   try {
     const result = await api("/api/ask", {
       method: "POST",
@@ -270,7 +270,7 @@ $("askBtn").addEventListener("click", async () => {
     alert(err.message);
   } finally {
     $("askBtn").disabled = false;
-    $("askBtn").textContent = "Ask Voxoryl";
+    $("askBtn").textContent = "Ask Voxy";
   }
 });
 
@@ -315,7 +315,7 @@ if (teachForm) {
 
 $("dailyBtn").addEventListener("click", async () => {
   const ok = window.confirm(
-    "Run Voxoryl’s daily check now?\n\nThis may take a minute and can update memory or start a Council session."
+    "Run Voxy’s daily check now?\n\nThis may take a minute and can update memory or start a Council session."
   );
   if (!ok) return;
 

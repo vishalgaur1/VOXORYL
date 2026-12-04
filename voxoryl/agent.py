@@ -262,17 +262,40 @@ async def _finish_turn(message: str, payload: dict[str, Any], *, user_already_lo
     """Persist every turn into chat_session (with rolling summary) before returning."""
     speak = str(payload.get("speak") or "").strip()
     try:
+        from voxoryl.diag_log import end_turn, step
+
+        step(
+            "finish",
+            detail=speak[:120] if speak else "(silent action)",
+            mode=str(payload.get("mode") or ""),
+            pipeline=payload.get("pipeline"),
+            ok=bool(payload.get("ok", True)),
+            llm_calls=payload.get("llm_calls"),
+            vl_calls=payload.get("vl_calls"),
+            action_only=bool(payload.get("action_only")),
+        )
+        end_turn(
+            ok=bool(payload.get("ok", True)),
+            mode=str(payload.get("mode") or payload.get("pipeline") or ""),
+            speak=speak,
+            llm_calls=payload.get("llm_calls"),
+            vl_calls=payload.get("vl_calls"),
+        )
+    except Exception:
+        pass
+    try:
         from voxoryl.chat_session import append as chat_append, compact_if_needed
 
         if not user_already_logged:
             chat_append("user", message)
         if speak:
             chat_append("assistant", speak)
-        # Don't block the reply on summarization
-        try:
-            asyncio.create_task(compact_if_needed())
-        except Exception:
-            await compact_if_needed()
+        # Action-only turns must not start a summary model call.
+        if not payload.get("action_only"):
+            try:
+                asyncio.create_task(compact_if_needed())
+            except Exception:
+                await compact_if_needed()
     except Exception:
         pass
     if speak and "episode" not in payload:
@@ -343,6 +366,12 @@ Rules:
 
 
 async def route_and_act(message: str, *, force_council: bool = False) -> dict[str, Any]:
+    from voxoryl.diag_log import current_turn, error as diag_error, span, start_turn, step
+
+    if not current_turn():
+        start_turn(message, source="route_and_act")
+    step("route", detail="force_council" if force_council else "normal")
+
     # L0-R: realtime deterministic commands — zero LLM / zero memory / zero VL
     if not force_council:
         try:
@@ -350,6 +379,7 @@ async def route_and_act(message: str, *, force_council: bool = False) -> dict[st
 
             cmd = match_l0r(message, partial=False)
             if cmd:
+                step("l0r_match", cmd=cmd)
                 out = await execute_l0r(cmd)
                 speak = finalize_speak(str(out.get("speak") or ""))
                 return await _finish_turn(
@@ -365,8 +395,63 @@ async def route_and_act(message: str, *, force_council: bool = False) -> dict[st
                         "council": None,
                     },
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            diag_error("l0r", exc)
+
+    # Obvious open/launch/navigate — apps start before any router or cloud model.
+    if not force_council:
+        from voxoryl.chrome_control import instant_desktop_kind, run_instant_desktop_action
+        from voxoryl.windows_ops import detect_app_name, is_open_app_request, open_app
+
+        fast_kind = instant_desktop_kind(message)
+        if fast_kind:
+            step("instant_desktop", path=fast_kind)
+            with span("instant_launch", path=fast_kind):
+                out = await run_instant_desktop_action(fast_kind)
+            ok = bool(out.get("ok"))
+            speak = "" if ok else str(out.get("speak") or "Couldn't open the browser.")
+            return await _finish_turn(
+                message,
+                {
+                    "ok": ok,
+                    "mode": "pipeline",
+                    "pipeline": "instant",
+                    "speak": speak,
+                    "action_only": ok,
+                    "llm_calls": 0,
+                    "vl_calls": 0,
+                    "tools": [{"tool": "chrome", "result": out}],
+                    "knowledge": None,
+                    "retrieved": [],
+                    "council": None,
+                },
+            )
+
+        # Any known desktop app: notepad, calc, spotify, edge, vscode, …
+        if is_open_app_request(message):
+            app_key = detect_app_name(message)
+            if app_key and app_key not in {"chrome"}:  # chrome covered above / chrome pipeline
+                import asyncio
+
+                step("instant_app", path=app_key)
+                out = await asyncio.to_thread(open_app, app_key)
+                ok = bool(out.get("ok"))
+                return await _finish_turn(
+                    message,
+                    {
+                        "ok": ok,
+                        "mode": "pipeline",
+                        "pipeline": "instant_app",
+                        "speak": "" if ok else str(out.get("speak") or f"Couldn't open {app_key}."),
+                        "action_only": ok,
+                        "llm_calls": 0,
+                        "vl_calls": 0,
+                        "tools": [{"tool": "windows", "result": out}],
+                        "knowledge": None,
+                        "retrieved": [],
+                        "council": None,
+                    },
+                )
 
     # Golden social no-ops — always deterministic (0 LLM), even with chat history
     if not force_council:
@@ -403,10 +488,12 @@ async def route_and_act(message: str, *, force_council: bool = False) -> dict[st
     if not pipe_name and not force_council:
         pipe_name = _continuation_pipeline(message)
     if pipe_name:
+        step("pipeline_match", pipeline=pipe_name)
         # Fast PC commands: no knowledge retrieve / rewrite (keeps talk snappy)
         fast_pipes = {"windows", "net_profile", "i18n", "todos", "books", "powertoys", "screen_type", "chrome"}
         retrieved: dict[str, Any] = {"matches": [], "context": ""}
-        pipe = await run_pipeline(pipe_name, message)
+        with span("pipeline_run", pipeline=pipe_name):
+            pipe = await run_pipeline(pipe_name, message)
         # Pure-action pipelines may return empty speak — do not coerce to "Done."
         action_silent = bool(pipe.get("action_only")) or pipe_name in {
             "windows",
@@ -523,13 +610,19 @@ async def route_and_act(message: str, *, force_council: bool = False) -> dict[st
         lower.startswith(p)
         for p in ("what", "who", "when", "where", "which", "how", "do i", "did i", "is my", "are my")
     ) or "?" in message
+    step("knowledge_retrieve:start")
     retrieved = await knowledge.retrieve_relevant_async(message)
+    step(
+        "knowledge_retrieve:end",
+        detail=f"matches={len((retrieved or {}).get('matches') or [])}",
+    )
     if (
         not force_council
         and looks_like_q
         and _knowledge_is_relevant(retrieved, message)
         and not any(k in lower for k in ("research", "search for", "look up", "email", "github", "screen", "market"))
     ):
+        step("knowledge_answer")
         speak = await _knowledge_answer(message, "", retrieved.get("context") or "", [])
         speak = finalize_speak(speak)
         knowledge_result = await log_message_to_knowledge(message)
@@ -648,27 +741,38 @@ async def route_and_act(message: str, *, force_council: bool = False) -> dict[st
     except Exception:
         screen_ctx = ""
 
-    raw = await chat_local(
-        [
-            {"role": "system", "content": ROUTER_SYSTEM},
-            {
-                "role": "user",
-                "content": (
-                    f"Recent conversation (use for follow-ups like 'sure' / 'go for it' / 'another'):\n"
-                    f"{chat_ctx or '(none yet)'}\n\n"
-                    f"{screen_ctx}"
-                    f"Memory:\n{mem}\n\nSkills:\n{skill_block}\n\n"
-                    f"{cold}\n"
-                    f"RELEVANT KNOWLEDGE (cite ONLY if clearly related to this message):\n{relevant}\n\n"
-                    f"Knowledge index (truncated):\n{know_full}\n\n"
-                    f"Owner said:\n{message}"
-                ),
-            },
-        ],
-        temperature=0.2,
-        kind="agent",
-    )
+    step("router_llm:start", detail="waiting on main/cloud model — common stuck point")
+    with span("router_llm"):
+        raw = await chat_local(
+            [
+                {"role": "system", "content": ROUTER_SYSTEM},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Recent conversation (use for follow-ups like 'sure' / 'go for it' / 'another'):\n"
+                        f"{chat_ctx or '(none yet)'}\n\n"
+                        f"{screen_ctx}"
+                        f"Memory:\n{mem}\n\nSkills:\n{skill_block}\n\n"
+                        f"{cold}\n"
+                        f"RELEVANT KNOWLEDGE (cite ONLY if clearly related to this message):\n{relevant}\n\n"
+                        f"Knowledge index (truncated):\n{know_full}\n\n"
+                        f"Owner said:\n{message}"
+                    ),
+                },
+            ],
+            temperature=0.2,
+            kind="agent",
+        )
+    step("router_llm:raw", detail=(raw or "")[:160])
     plan = await locked_router_parse(raw)
+    step(
+        "router_plan",
+        detail=str(plan.get("mode") or ""),
+        tools=",".join(
+            str((t or {}).get("name") or t) for t in (plan.get("tools") or [])[:6]
+        )
+        or None,
+    )
     if retrieved.get("matches") and relevant_ok and plan.get("mode") == "council" and not plan.get("tools"):
         plan["mode"] = "answer"
         plan["use_council"] = False
@@ -1621,10 +1725,20 @@ async def _spoken_summary(request: str, draft: str, context: dict[str, Any]) -> 
     return finalize_speak(cleaned[:500] or draft[:400])
 
 
+_last_tts_error = ""
+
+
+def tts_failure_reason() -> str:
+    """Why the last neural synthesis failed, or empty when it succeeded."""
+    return _last_tts_error
+
+
 async def synthesize_speech(text: str, *, voice: str | None = None) -> bytes:
     """Natural male neural TTS via edge-tts (Andrew Multi EN / Madhur HI)."""
+    global _last_tts_error
     raw = (text or "").strip()
     if not raw:
+        _last_tts_error = ""
         return b""
     try:
         import edge_tts
@@ -1632,15 +1746,15 @@ async def synthesize_speech(text: str, *, voice: str | None = None) -> bytes:
         from voxoryl.i18n_voice import voice_for_text
 
         chosen = voice or voice_for_text(raw)
-        # Slightly slower + warmer than default robotic clip
+        # Slightly slower and a touch lower than the clipped default.
         last_err: Exception | None = None
         for attempt in range(2):
             try:
                 communicate = edge_tts.Communicate(
                     raw,
                     chosen,
-                    rate="+12%",
-                    pitch="-1Hz",
+                    rate="-6%",
+                    pitch="-2Hz",
                 )
                 buf = io.BytesIO()
                 async for chunk in communicate.stream():
@@ -1648,6 +1762,7 @@ async def synthesize_speech(text: str, *, voice: str | None = None) -> bytes:
                         buf.write(chunk["data"])
                 audio = buf.getvalue()
                 if audio:
+                    _last_tts_error = ""
                     return audio
             except Exception as exc:
                 last_err = exc
@@ -1655,6 +1770,8 @@ async def synthesize_speech(text: str, *, voice: str | None = None) -> bytes:
                 await asyncio.sleep(0.35)
         if last_err:
             raise last_err
+        _last_tts_error = f"Edge neural voice {chosen} returned no audio."
         return b""
-    except Exception:
+    except Exception as exc:
+        _last_tts_error = f"Edge neural voice failed: {exc}"[:400]
         return b""

@@ -121,7 +121,7 @@ async def vision_describe(path: str, question: str = "", *, require_computer_use
         "Describe this computer screen for an assistant that will click and type. "
         "List visible windows, buttons, text fields, and what the user might be doing. Be concrete."
     )
-    b64 = _image_to_b64(p)
+    b64 = await asyncio.to_thread(_image_to_b64, p)
     payload = {
         "model": settings.ollama_vision_model,
         "messages": [
@@ -133,11 +133,18 @@ async def vision_describe(path: str, question: str = "", *, require_computer_use
         ],
         "stream": False,
         "think": False,
-        "keep_alive": "10m",
+        "keep_alive": 0,  # unload VL immediately — don't fight chat model for 6GB VRAM
         "options": {"temperature": 0.2, "num_ctx": 4096},
     }
     try:
-        async with httpx.AsyncClient(timeout=180.0) as client:
+        try:
+            from voxoryl.ollama_runtime import ensure_single_slot
+
+            await ensure_single_slot(settings.ollama_vision_model)
+        except Exception:
+            pass
+        # Hard cap so a wedged local VL model cannot freeze the whole API.
+        async with httpx.AsyncClient(timeout=45.0) as client:
             r = await client.post(f"{settings.ollama_base_url}/api/chat", json=payload)
             if r.status_code >= 400:
                 return {"ok": False, "error": r.text, "model": settings.ollama_vision_model}

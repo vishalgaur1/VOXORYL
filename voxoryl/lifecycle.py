@@ -167,6 +167,11 @@ def ensure_ollama() -> dict[str, Any]:
     log_f = open(log_path, "a", encoding="utf-8", errors="replace")
     log_f.write(f"\n--- ollama serve {_now()} ---\n")
     log_f.flush()
+    # Consumer GPUs (e.g. 6GB): never keep 3 models resident.
+    env = os.environ.copy()
+    env.setdefault("OLLAMA_MAX_LOADED_MODELS", "1")
+    env.setdefault("OLLAMA_NUM_PARALLEL", "1")
+    env.setdefault("OLLAMA_KEEP_ALIVE", "3m")
     try:
         proc = subprocess.Popen(
             [exe, "serve"],
@@ -174,6 +179,7 @@ def ensure_ollama() -> dict[str, Any]:
             stdout=log_f,
             stderr=subprocess.STDOUT,
             creationflags=CREATE_NO_WINDOW,
+            env=env,
         )
     except OSError as exc:
         log_f.close()
@@ -423,7 +429,7 @@ def open_url_in_browser(url: str) -> dict[str, Any]:
 
 
 def pin_voxoryl_windows() -> None:
-    """Best-effort always-on-top for windows titled VOXORYL."""
+    """Best-effort always-on-top for windows titled Voxy / VOXORYL."""
     if os.name != "nt":
         return
     try:
@@ -450,7 +456,8 @@ def pin_voxoryl_windows() -> None:
                 return True
             buf = ctypes.create_unicode_buffer(length + 1)
             GetWindowTextW(hwnd, buf, length + 1)
-            if "VOXORYL" in (buf.value or "").upper():
+            title = (buf.value or "").upper()
+            if "VOXY" in title or "VOXORYL" in title:
                 SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
             return True
 

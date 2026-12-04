@@ -97,7 +97,7 @@ async def vision_on_image(path: str, question: str = "") -> dict[str, Any]:
         "messages": [{"role": "user", "content": prompt, "images": [b64]}],
         "stream": False,
         "think": False,
-        "keep_alive": "10m",
+        "keep_alive": 0,
         "options": {"temperature": 0.2, "num_ctx": 4096},
     }
     try:

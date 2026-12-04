@@ -42,7 +42,7 @@ STATIC_VERSION = str(int(__import__("time").time()))
 
 def _static_bust() -> str:
     stamps = [int(float(STATIC_VERSION))]
-    for name in ("widget.css", "orb.js", "widget.js", "widget.html"):
+    for name in ("widget.css", "orb.js", "listen_commit.js", "widget.js", "widget.html"):
         path = STATIC_DIR / name
         if path.exists():
             try:
@@ -55,7 +55,7 @@ def _static_bust() -> str:
 def _widget_html() -> str:
     html = (STATIC_DIR / "widget.html").read_text(encoding="utf-8")
     v = _static_bust()
-    for name in ("widget.css", "orb.js", "widget.js"):
+    for name in ("widget.css", "orb.js", "listen_commit.js", "widget.js"):
         html = html.replace(f"/assets/{name}", f"/assets/{name}?v={v}")
     return html
 
@@ -153,6 +153,31 @@ async def lifespan(_: FastAPI):
     except Exception:
         pass
     start_daemon()
+    # Warm local ASR so the first mic utterance isn't a cold-start stall
+    try:
+        import asyncio as _asyncio
+
+        from voxoryl.transcribe import asr_status, _pick_backend, _load_parakeet, _load_whisper
+
+        st = asr_status()
+        if st.get("ok"):
+
+            async def _warm_asr() -> None:
+                def _load() -> None:
+                    try:
+                        choice = _pick_backend("en")
+                        if choice == "parakeet":
+                            _load_parakeet()
+                        else:
+                            _load_whisper()
+                    except Exception:
+                        pass
+
+                await _asyncio.to_thread(_load)
+
+            _asyncio.create_task(_warm_asr())
+    except Exception:
+        pass
     yield
     try:
         from voxoryl.supervisor import get_supervisor
@@ -294,7 +319,13 @@ def _is_desktop_session() -> bool:
 
 @app.get("/api/status")
 async def status() -> dict[str, Any]:
-    models = await list_local_models()
+    # Keep boot/widget probes fast — never stall the event loop on a wedged Ollama.
+    import asyncio
+
+    try:
+        models = await asyncio.wait_for(list_local_models(), timeout=1.5)
+    except Exception:
+        models = []
     wanted = settings.main_model
     fast = settings.fast_model
     try:
@@ -310,11 +341,15 @@ async def status() -> dict[str, Any]:
         supervisor_health = get_supervisor().health()
     except Exception:
         supervisor_health = {"ok": False}
+    try:
+        ollama_ok = await asyncio.wait_for(ollama_available(), timeout=1.2)
+    except Exception:
+        ollama_ok = False
     return {
         "ok": True,
         "supervisor": supervisor_health,
         "runtime_rules": "voxoryl/RUNTIME_RULES.md",
-        "ollama": await ollama_available(),
+        "ollama": ollama_ok,
         "model": wanted,
         "main_model": wanted,
         "fast_model": fast,
@@ -1239,18 +1274,22 @@ async def ask_stream(body: AskBody) -> Any:
     from fastapi.responses import StreamingResponse
 
     from voxoryl.agent import _finish_turn, _is_greeting_or_smalltalk, route_and_act
+    from voxoryl.diag_log import error as diag_error, start_turn, step
     from voxoryl.inference import effective_mode, missing_cloud_speak, stream_cloud, stream_ollama
     from voxoryl.llm import resolve_chat_model
     from voxoryl.style import speak_system
 
     async def gen():
         msg = (body.message or "").strip()
+        start_turn(msg, source="ask_stream")
+        step("ui_phase", detail="thinking/acting")
         # Pipelines / tools / council: one-shot (tools stay local)
         if body.force_council or not _is_greeting_or_smalltalk(msg):
             try:
                 result = await route_and_act(msg, force_council=body.force_council)
                 yield f"data: {_json.dumps({'type': 'done', **result})}\n\n"
             except Exception as exc:
+                diag_error("ask_stream", exc)
                 yield f"data: {_json.dumps({'type': 'error', 'speak': str(exc)[:400]})}\n\n"
             return
 
@@ -1774,7 +1813,49 @@ async def i18n_api(body: I18nBody) -> dict[str, Any]:
 
 @app.post("/api/ask")
 async def ask(body: AskBody) -> dict[str, Any]:
-    return await route_and_act(body.message, force_council=body.force_council)
+    from voxoryl.diag_log import error as diag_error, start_turn
+
+    start_turn(body.message or "", source="ask")
+    try:
+        return await route_and_act(body.message, force_council=body.force_council)
+    except Exception as exc:
+        diag_error("ask", exc)
+        raise
+
+
+@app.get("/api/diag")
+async def diag_info(n: int = 80) -> dict[str, Any]:
+    """Tail of thinking.log — open this when Voxy is stuck on Thinking."""
+    from voxoryl.diag_log import paths, tail_thinking
+
+    return {
+        "ok": True,
+        "paths": paths(),
+        "tail": tail_thinking(n),
+        "hint": "Open thinking.log while stuck — last stage is where it froze.",
+    }
+
+
+@app.post("/api/diag/event")
+async def diag_event(request: Request) -> dict[str, Any]:
+    """Widget mic/wake breadcrumbs → thinking.log (no LLM)."""
+    from voxoryl.diag_log import step
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    stage = str(body.get("stage") or "client_event")[:80]
+    detail = str(body.get("detail") or "")[:200]
+    extras = {
+        k: body.get(k)
+        for k in ("phase", "listening", "wakeOnlyMode", "error", "lang")
+        if body.get(k) is not None
+    }
+    step(stage, detail=detail, source="widget", **extras)
+    return {"ok": True}
 
 
 @app.get("/api/chat")
@@ -1809,10 +1890,22 @@ async def council_only(body: AskBody) -> dict[str, Any]:
 
 @app.post("/api/speak")
 async def speak(body: SpeakBody) -> Response:
+    from voxoryl.agent import tts_failure_reason
+    from voxoryl.i18n_voice import voice_for_text
+
     audio = await synthesize_speech(body.text)
     if not audio:
-        raise HTTPException(status_code=503, detail="TTS unavailable — install edge-tts or use browser speech")
-    return Response(content=audio, media_type="audio/mpeg")
+        reason = tts_failure_reason() or "Edge neural TTS returned no audio."
+        voice = voice_for_text(body.text or "")
+        raise HTTPException(
+            status_code=503,
+            detail=f"Neural voice {voice} unavailable. {reason}",
+        )
+    return Response(
+        content=audio,
+        media_type="audio/mpeg",
+        headers={"X-Voxoryl-Voice": voice_for_text(body.text or "")},
+    )
 
 
 @app.get("/api/transcribe/status")
@@ -1824,10 +1917,26 @@ async def transcribe_status() -> dict[str, Any]:
 
 @app.post("/api/transcribe")
 async def transcribe_api(file: UploadFile = File(...), language: str = "en") -> dict[str, Any]:
+    from voxoryl.diag_log import step
     from voxoryl.transcribe import transcribe_bytes
 
     data = await file.read()
-    return await transcribe_bytes(data, filename=file.filename or "audio.webm", language=language)
+    out = await transcribe_bytes(data, filename=file.filename or "audio.webm", language=language)
+    if out.get("ok"):
+        step(
+            "transcribe",
+            detail=str(out.get("text") or "")[:120],
+            backend=str(out.get("backend") or ""),
+            bytes=len(data),
+        )
+    else:
+        step(
+            "transcribe_empty",
+            detail=str(out.get("error") or "empty"),
+            backend=str(out.get("backend") or ""),
+            bytes=len(data),
+        )
+    return out
 
 
 @app.post("/api/daily/run")

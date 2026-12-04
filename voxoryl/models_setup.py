@@ -151,7 +151,7 @@ def _warm_model(name: str, *, timeout: float = 8.0) -> dict[str, Any]:
             "model": name,
             "prompt": "ok",
             "stream": False,
-            "keep_alive": "10m",
+            "keep_alive": "3m",
             "options": {"num_predict": 1},
         }
     ).encode("utf-8")
@@ -162,6 +162,13 @@ def _warm_model(name: str, *, timeout: float = 8.0) -> dict[str, Any]:
         method="POST",
     )
     try:
+        # Free other runners first so warm doesn't stack models in VRAM.
+        try:
+            from voxoryl.ollama_runtime import unload_others
+
+            unload_others(name)
+        except Exception:
+            pass
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return {"ok": 200 <= resp.status < 300, "model": name, "warmed": True}
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -172,7 +179,7 @@ def ensure_models_ready(*, wait_seconds: float = 12.0, warm: bool = True) -> dic
     """
     Product launch path: confirm required models exist; do not re-download if present.
     Missing models kick off a background pull and we wait briefly, then continue.
-    Optional short warm of the chat model (VRAM may stay loaded in Ollama).
+    Warm ONLY the main chat model — never stack fast+main+vision in VRAM.
     """
     import time
 
@@ -197,23 +204,10 @@ def ensure_models_ready(*, wait_seconds: float = 12.0, warm: bool = True) -> dic
     still_missing = [m for m in wanted if m not in present]
 
     warm_results: list[dict[str, Any]] = []
-    # Prefer warming the tiny fast model first (snappy "hi"); then main if still present.
-    catalog = load_catalog()
-    fast = _env_model(
-        "VOXORYL_FAST_MODEL",
-        str((catalog.get("default_bundle") or {}).get("fast") or "qwen2.5:0.5b"),
-    )
+    # One resident model only (main). Fast tier loads on demand and evicts main.
     chat = wanted[0] if wanted else None
-    warm_order = []
-    if fast and fast in present:
-        warm_order.append(fast)
-    if chat and chat in present and chat not in warm_order:
-        warm_order.append(chat)
-    if warm:
-        budget = min(8.0, max(3.0, wait_seconds))
-        per = budget / max(1, len(warm_order)) if warm_order else budget
-        for name in warm_order[:2]:
-            warm_results.append(_warm_model(name, timeout=per))
+    if warm and chat and chat in present:
+        warm_results.append(_warm_model(chat, timeout=min(8.0, max(3.0, wait_seconds))))
 
     return {
         "ok": not still_missing,

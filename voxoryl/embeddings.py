@@ -59,7 +59,7 @@ async def embed_text(text: str) -> list[float] | None:
                 json={
                     "model": settings.ollama_embed_model,
                     "prompt": key,
-                    "keep_alive": "5m",
+                    "keep_alive": 0,  # embed is transient — free slot for chat model
                 },
             )
             if r.status_code >= 400:

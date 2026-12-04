@@ -14,7 +14,14 @@ L0R_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("CANCEL", re.compile(rf"^\s*{_L0_PREFIX}(cancel|abort|never\s*mind|nevermind)\b", re.I)),
     ("PAUSE", re.compile(rf"^\s*{_L0_PREFIX}(pause|wait|hold\s*on)\b", re.I)),
     ("RESUME", re.compile(rf"^\s*{_L0_PREFIX}(resume|continue|go\s*on)\b", re.I)),
-    ("QUIET", re.compile(rf"^\s*{_L0_PREFIX}(quiet|shh|silence|mute)\b", re.I)),
+    # System volume — must run before QUIET so "mute" isn't swallowed as TTS-cancel.
+    ("VOL_MUTE", re.compile(rf"^\s*{_L0_PREFIX}(mute|unmute|toggle\s*mute)\b", re.I)),
+    ("VOL_UP", re.compile(rf"^\s*{_L0_PREFIX}(volume\s*up|louder|turn\s*up\s*(?:the\s*)?volume)\b", re.I)),
+    ("VOL_DOWN", re.compile(rf"^\s*{_L0_PREFIX}(volume\s*down|quieter|softer|turn\s*down\s*(?:the\s*)?volume)\b", re.I)),
+    ("BRIGHT_UP", re.compile(rf"^\s*{_L0_PREFIX}(brightness\s*up|brighter|raise\s*brightness)\b", re.I)),
+    ("BRIGHT_DOWN", re.compile(rf"^\s*{_L0_PREFIX}(brightness\s*down|dim(?:mer)?|lower\s*brightness)\b", re.I)),
+    # TTS only — do not match bare "mute" (that is VOL_MUTE).
+    ("QUIET", re.compile(rf"^\s*{_L0_PREFIX}(quiet|shh+|be\s*quiet|silence(?:\s*please)?)\b", re.I)),
     ("LISTEN", re.compile(rf"^\s*{_L0_PREFIX}(listen|hear\s*me)\b", re.I)),
     ("SLEEP", re.compile(rf"^\s*{_L0_PREFIX}(sleep|go\s*to\s*sleep|disable)\b", re.I)),
     (
@@ -109,6 +116,31 @@ async def execute_l0r(cmd: str) -> dict[str, Any]:
         cm.cancel(Scope.TTS, reason="QUIET")
         await bus.emit("realtime", "l0r", {"cmd": cmd})
         return {"ok": True, "mode": "l0r", "cmd": cmd, "speak": ""}
+
+    if cmd in {"VOL_MUTE", "VOL_UP", "VOL_DOWN", "BRIGHT_UP", "BRIGHT_DOWN"}:
+        import asyncio
+
+        from voxoryl.windows_ops import set_brightness, volume_nudge
+
+        if cmd == "VOL_MUTE":
+            out = await asyncio.to_thread(volume_nudge, "mute")
+        elif cmd == "VOL_UP":
+            out = await asyncio.to_thread(volume_nudge, "up")
+        elif cmd == "VOL_DOWN":
+            out = await asyncio.to_thread(volume_nudge, "down")
+        elif cmd == "BRIGHT_UP":
+            out = await asyncio.to_thread(lambda: set_brightness(delta=15))
+        else:
+            out = await asyncio.to_thread(lambda: set_brightness(delta=-15))
+        await bus.emit("realtime", "l0r", {"cmd": cmd})
+        return {
+            "ok": bool(out.get("ok", True)),
+            "mode": "l0r",
+            "cmd": cmd,
+            "speak": "",
+            "action_only": True,
+            "result": out,
+        }
 
     if cmd == "LISTEN":
         state.set_wake(WakeState.AWARE)

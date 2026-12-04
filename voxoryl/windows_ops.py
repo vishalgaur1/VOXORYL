@@ -66,8 +66,11 @@ APP_CATALOG: dict[str, list[str]] = {
 APP_ALIASES: list[tuple[str, str]] = [
     ("google chrome", "chrome"),
     ("chrome browser", "chrome"),
+    ("web browser", "chrome"),
+    ("the browser", "chrome"),
     ("chromium", "chrome"),
     ("chrome", "chrome"),
+    ("browser", "chrome"),
     ("ms edge", "edge"),
     ("microsoft edge", "edge"),
     ("edge", "edge"),

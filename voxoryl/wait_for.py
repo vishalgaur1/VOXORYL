@@ -142,13 +142,21 @@ async def wait_for_navigation(
     }
 
 
-async def wait_for_youtube_ready(*, timeout_ms: int = CONTENT_TIMEOUT_MS) -> dict[str, Any]:
+async def wait_for_youtube_ready(
+    *,
+    timeout_ms: int = CONTENT_TIMEOUT_MS,
+    min_tiles: int = 1,
+) -> dict[str, Any]:
     """
-    Wait until YouTube tab/content is ready for grounding/click:
-    URL on youtube.com + (tiles via CDP OR window title OR document complete).
+    Wait until YouTube home/search feed can be clicked.
+    Prefer real video tile count (CDP). Title-only is a last-resort soft ok
+    after most of the timeout — never treat document.ready alone as feed-ready.
     """
+    need = max(1, int(min_tiles or 1))
     t0 = time.perf_counter()
     deadline = t0 + max(0.05, timeout_ms / 1000.0)
+    # Soft title ok earlier — without CDP we often never see tile counts.
+    soft_after = t0 + max(0.05, min(4.0, (timeout_ms / 1000.0) * 0.35))
     last: dict[str, Any] = {}
     while time.perf_counter() < deadline:
         from voxoryl.cancellation import get_cancellation
@@ -159,13 +167,10 @@ async def wait_for_youtube_ready(*, timeout_ms: int = CONTENT_TIMEOUT_MS) -> dic
         url = str(state.get("url") or "").lower()
         title = str(state.get("title") or state.get("window_title") or "").lower()
         tiles = int(state.get("video_tiles") or 0)
-        ready = str(state.get("ready_state") or "").lower()
         on_yt = "youtube.com" in url or "youtube" in title
-        content_ok = tiles >= 1 or ready in {"complete", "interactive"} or (
-            "youtube" in title and title.strip() not in {"", "new tab"}
-        )
-        if on_yt and content_ok:
-            await asyncio.sleep(0.1)
+        # Hard ready: enough clickable tiles (home feed / results).
+        if on_yt and tiles >= need:
+            await asyncio.sleep(0.25)  # let layout settle after tiles appear
             return {
                 "ok": True,
                 "verified": True,
@@ -174,19 +179,27 @@ async def wait_for_youtube_ready(*, timeout_ms: int = CONTENT_TIMEOUT_MS) -> dic
                 "video_tiles": tiles,
                 "ready_state": state.get("ready_state"),
                 "source": state.get("source"),
+                "min_tiles": need,
                 "latency_ms": int((time.perf_counter() - t0) * 1000),
             }
-        # Soft UIA/title path without CDP
-        if not state.get("cdp") and "youtube" in title:
-            await asyncio.sleep(0.12)
+        # Soft: no CDP / no tiles yet — only late in the wait, and only if clearly on YouTube
+        if (
+            time.perf_counter() >= soft_after
+            and on_yt
+            and "youtube" in title
+            and "new tab" not in title
+        ):
+            await asyncio.sleep(0.35)
             return {
                 "ok": True,
                 "verified": True,
-                "url": "",
-                "title": state.get("window_title"),
-                "video_tiles": 0,
-                "ready_state": "",
-                "source": "window_title",
+                "soft": True,
+                "url": state.get("url") or "",
+                "title": state.get("title") or state.get("window_title"),
+                "video_tiles": tiles,
+                "ready_state": state.get("ready_state"),
+                "source": state.get("source") or "window_title_soft",
+                "min_tiles": need,
                 "latency_ms": int((time.perf_counter() - t0) * 1000),
             }
         await asyncio.sleep(POLL_S)

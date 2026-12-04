@@ -635,7 +635,7 @@ async def ground_nth_video(index: int = 1, *, allow_vl: bool = True, dry_run: bo
     try:
         from voxoryl.wait_for import wait_for_youtube_ready
 
-        ready = await wait_for_youtube_ready(timeout_ms=18_000)
+        ready = await wait_for_youtube_ready(timeout_ms=30_000, min_tiles=index)
         if not ready.get("ok"):
             return {
                 "ok": False,

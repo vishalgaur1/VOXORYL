@@ -60,7 +60,37 @@ let micMuted = false; // HARD mute while Voxoryl speaks (blocks feedback loop)
 let ignoreUntil = 0;
 let lastSpoken = "";
 let currentAudio = null;
-let pendingText = "";
+const VoxorylListen = window.VoxorylListen || {
+  createTurn: () => ({ pendingText: "", pendingInterim: "" }),
+  textOf: (t) => `${t.pendingText || ""} ${t.pendingInterim || ""}`.replace(/\s+/g, " ").trim(),
+  preview: (t, finals, interim) => `${t.pendingText || ""} ${finals || ""} ${interim || ""}`.replace(/\s+/g, " ").trim(),
+  noteResult: (t, finals, interim) => {
+    if (String(finals || "").trim()) {
+      t.pendingText = `${t.pendingText} ${String(finals).trim()}`.replace(/\s+/g, " ").trim();
+      t.pendingInterim = "";
+    }
+    if (String(interim || "").trim()) t.pendingInterim = String(interim).trim();
+    return `${t.pendingText} ${t.pendingInterim}`.replace(/\s+/g, " ").trim();
+  },
+  takeUtterance: (t) => {
+    const text = `${t.pendingText || ""} ${t.pendingInterim || ""}`.replace(/\s+/g, " ").trim();
+    t.pendingText = "";
+    t.pendingInterim = "";
+    return text;
+  },
+  resetTurn: (t) => {
+    t.pendingText = "";
+    t.pendingInterim = "";
+  },
+  prepareRestart: (t, keep) => {
+    if (!keep) {
+      t.pendingText = "";
+      t.pendingInterim = "";
+    }
+    return `${t.pendingText || ""} ${t.pendingInterim || ""}`.replace(/\s+/g, " ").trim();
+  },
+};
+const listenTurn = VoxorylListen.createTurn();
 let silenceTimer = null;
 let mediaRecorder = null;
 let mediaStream = null;
@@ -72,6 +102,10 @@ let listenRecoverTimer = null;
 let wakeArmed = false;
 let hasStartedOnce = false;
 let wakeOnlyMode = false; // ambient: only promote to full listen on "Hey Voxy"
+/** Web Speech `network` errors → switch to local Parakeet/Whisper loop. */
+let localListenMode = false;
+let localListenTimer = null;
+let networkMicFails = 0;
 let preferredMicId = localStorage.getItem("voxoryl.micDeviceId") || "";
 let preferredSpeakerId = localStorage.getItem("voxoryl.speakerDeviceId") || "";
 let inferenceMode = "local";
@@ -85,14 +119,21 @@ let shutdownSent = false;
 let bootRunning = false;
 
 const POST_SPEAK_COOLDOWN_MS = 900; // wait after TTS before opening mic
-const SILENCE_COMMIT_MS = 1450; // longer — compound sentences need room
+const SILENCE_COMMIT_MS = 1450; // compound sentences
+const SILENCE_FAST_MS = 700; // short action verbs — act faster
 const POST_ACTION_COOLDOWN_MS = 200; // brief settle after silent actions
 const MEDIA_PREROLL_MAX_CHUNKS = 2; // ~500ms at 250ms timeslice
 const BOOT_TIMEOUT_MS = 90_000;
-/** Primary wake: "Hey Voxy" — also hey/ok voxoryl.
- *  Note: voxoryl != voxy+ryl — use alternation. */
-const WAKE_RE = /^(hey\s+(?:voxy|voxoryl)|ok(?:ay)?\s+(?:voxy|voxoryl)|voxoryl)\b[,:]?\s*/i;
-const WAKE_ANYWHERE_RE = /\b(hey\s+(?:voxy|voxoryl)|ok(?:ay)?\s+(?:voxy|voxoryl))\b/i;
+/** Primary wake: "Hey Voxy" — also hey/ok voxoryl + common ASR mishears. */
+const WAKE_NAME = String.raw`(?:voxy|voxie|voxee|voxyi|boxy|foxy|woxy|voxoryl|vox|voksy|voksi)`;
+const WAKE_RE = new RegExp(
+  String.raw`^(?:hey\s+${WAKE_NAME}|ok(?:ay)?\s+${WAKE_NAME}|${WAKE_NAME})\b[,:]?\s*`,
+  "i"
+);
+const WAKE_ANYWHERE_RE = new RegExp(
+  String.raw`\b(?:hey\s+${WAKE_NAME}|ok(?:ay)?\s+${WAKE_NAME})\b`,
+  "i"
+);
 const LANG_TO_SR = {
   en: "en-GB",
   hi: "hi-IN",
@@ -103,6 +144,31 @@ const LANG_TO_SR = {
 
 function apiUrl(path) {
   return `${API_BASE}${path}`;
+}
+
+/** Push mic/wake breadcrumbs into thinking.log (server). Throttled. */
+let _diagClientLast = 0;
+function diagClient(stage, fields) {
+  const now = Date.now();
+  // Always log wake hits; throttle noisy mic_start / heard
+  const wakeish = /wake/i.test(stage);
+  if (!wakeish && now - _diagClientLast < 800) return;
+  _diagClientLast = now;
+  try {
+    fetch(apiUrl("/api/diag/event"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        stage: `client_${stage}`,
+        detail: fields && fields.detail != null ? String(fields.detail) : "",
+        phase,
+        listening: !!listening,
+        wakeOnlyMode: !!wakeOnlyMode,
+        ...(fields || {}),
+      }),
+      keepalive: true,
+    }).catch(() => {});
+  } catch (_) {}
 }
 
 function applyInferenceUI(inf) {
@@ -123,7 +189,7 @@ function applyInferenceUI(inf) {
     hint =
       inf.cloud_hint ||
       inf.hint ||
-      "Cloud needs a free API key. Add GROQ_API_KEY=… (or VOXORYL_CLOUD_API_KEY=…) to your .env in the Voxoryl folder, then restart Desktop Voxoryl.";
+      "Cloud needs a free API key. Add GROQ_API_KEY=… (or VOXORYL_CLOUD_API_KEY=…) to your .env in the Voxy folder, then restart Desktop Voxy.";
   }
   if (inferHint) {
     inferHint.textContent = hint;
@@ -135,12 +201,12 @@ function friendlyInferenceError(err, nextMode) {
   const raw = String(err?.message || err || "").trim();
   if (/failed to fetch|networkerror|load failed|aborterror|network request failed/i.test(raw)) {
     if (nextMode === "cloud" && !cloudConfigured) {
-      return "Cloud needs a free API key. Add GROQ_API_KEY=… to .env (see .env.example), then restart Desktop Voxoryl.";
+      return "Cloud needs a free API key. Add GROQ_API_KEY=… to .env (see .env.example), then restart Desktop Voxy.";
     }
-    return "Can't reach the Voxoryl server. Use Menu → Reload widget, or restart Desktop Voxoryl.";
+    return "Can't reach the Voxy server. Use Menu → Reload widget, or restart Desktop Voxy.";
   }
   if (/^failed to fetch$/i.test(raw) || !raw) {
-    return "Can't reach the Voxoryl server. Restart Desktop Voxoryl and try again.";
+    return "Can't reach the Voxy server. Restart Desktop Voxy and try again.";
   }
   return raw.slice(0, 160);
 }
@@ -176,7 +242,7 @@ async function setInferenceMode(mode) {
     cloud_configured: cloudConfigured,
     cloud_hint:
       next === "cloud" && !cloudConfigured
-        ? "Cloud needs a free API key. Add GROQ_API_KEY=… (or VOXORYL_CLOUD_API_KEY=…) to your .env in the Voxoryl folder, then restart Desktop Voxoryl."
+        ? "Cloud needs a free API key. Add GROQ_API_KEY=… (or VOXORYL_CLOUD_API_KEY=…) to your .env in the Voxy folder, then restart Desktop Voxy."
         : "",
   });
   try {
@@ -405,25 +471,35 @@ function setPhase(next, label) {
   phase = next;
   const uiPhase = next === "acting" ? "thinking" : next;
   const display = phaseDisplayLabel(next, label);
+  // Ambient wake: keep orb in listening visually so "Say Hey Voxy" isn't a dead idle flash
+  const orbPhase =
+    next === "idle" && label && /hey voxy/i.test(String(label)) ? "listening" : uiPhase;
   orb.classList.remove("idle", "listening", "thinking", "acting", "speaking");
-  orb.classList.add(uiPhase);
+  orb.classList.add(orbPhase);
   if (state) {
-    state.dataset.phase = uiPhase;
-    // Orb caption stays short uppercase phase names on the main surface
     const orbCaption =
-      uiPhase === "listening"
-        ? "Listening"
-        : uiPhase === "thinking"
-          ? "Thinking"
-          : uiPhase === "speaking"
-            ? "Speaking"
-            : label && next === "idle" && label !== "Idle"
-              ? label
-              : "Idle";
-    state.textContent = orbCaption;
-    state.classList.remove("is-status-tick");
-    void state.offsetWidth;
-    state.classList.add("is-status-tick");
+      orbPhase === "listening" && next === "idle" && label
+        ? "Say Hey Voxy"
+        : orbPhase === "listening"
+          ? "Listening"
+          : orbPhase === "thinking"
+            ? "Thinking"
+            : orbPhase === "speaking"
+              ? "Speaking"
+              : label && next === "idle" && label !== "Idle"
+                ? label
+                : "Idle";
+    const phaseChanged = state.dataset.phase !== orbPhase;
+    const captionChanged = state.textContent !== orbCaption;
+    state.dataset.phase = orbPhase;
+    // Only tick animation when something actually changed — prevents SAY HEY VOXY flicker
+    // on every WebView2 recognition restart.
+    if (captionChanged) state.textContent = orbCaption;
+    if (phaseChanged || captionChanged) {
+      state.classList.remove("is-status-tick");
+      void state.offsetWidth;
+      state.classList.add("is-status-tick");
+    }
   }
   syncStatusChrome(next, display);
   const transport = document.querySelector(".transport");
@@ -449,9 +525,9 @@ function releaseMicMute() {
 
 function hardMuteMic() {
   micMuted = true;
+  listening = false;
   try {
     if (recognition) {
-      listening = false;
       recognition.abort();
     }
   } catch (_) {
@@ -459,31 +535,29 @@ function hardMuteMic() {
       recognition && recognition.stop();
     } catch (_) {}
   }
-  // Keep pre-roll stream alive when possible; only pause recorder chunks mid-turn
+  // Stop capture/VAD during TTS/agent turns so ambient listen can re-arm cleanly after
   stopMediaCapture(false);
 }
 
-async function resumeListeningAfterTurn() {
+async function resumeListeningAfterTurn(opts) {
+  const immediate = Boolean(opts && opts.immediate);
   if (stopRequested) {
     setPhase("idle", "Idle");
-    // Keep wake-armed ambient listen after a hard stop flag from turn? No — stopRequested means Stop.
     return;
   }
   releaseMicMute();
-  ignoreUntil = Math.max(ignoreUntil, Date.now() + POST_ACTION_COOLDOWN_MS);
-  wakeOnlyMode = false;
+  if (!immediate) {
+    ignoreUntil = Math.max(ignoreUntil, Date.now() + POST_ACTION_COOLDOWN_MS);
+  }
+  // Always return to wake-gated ambient listen — never free-listen every word.
   wakeArmed = true;
   hasStartedOnce = true;
-  // Do NOT claim Listening until startListen actually opens the mic
-  setPhase("thinking", "Reconnecting mic…");
-  await sleep(POST_ACTION_COOLDOWN_MS);
-  if (stopRequested) return;
-  if (wantContinuous) {
-    startListen(true);
-  } else {
-    // Continuous off: still arm ambient wake listen after first Start
-    armWakeListen();
+  if (!immediate) {
+    setPhase("idle", "Say Hey Voxy");
+    await sleep(POST_ACTION_COOLDOWN_MS);
   }
+  if (stopRequested) return;
+  armWakeListen();
 }
 
 function stopSpeechPlayback() {
@@ -507,7 +581,7 @@ function escapeHtml(s) {
 }
 
 function bubbleHtml(role, content) {
-  const who = role === "assistant" ? "Voxoryl" : "You";
+  const who = role === "assistant" ? "Voxy" : "You";
   return `<span class="who">${who}</span><span class="bubble__text">${escapeHtml(content)}</span>`;
 }
 
@@ -678,6 +752,7 @@ async function speakText(text) {
   stopSpeechPlayback();
   ignoreUntil = Date.now() + 60_000; // until we clear after speak
   let playedNeural = false;
+  let neuralFail = "";
   try {
     const res = await fetch(apiUrl("/api/speak"), {
       method: "POST",
@@ -700,12 +775,34 @@ async function speakText(text) {
           audio.play().catch(reject);
         });
         playedNeural = true;
+        const voiceName = res.headers.get("X-Voxoryl-Voice") || "Edge neural";
+        if (voicePill) voicePill.title = voiceName;
+      } else {
+        neuralFail = "Neural voice returned empty audio.";
+      }
+    } else {
+      try {
+        const err = await res.json();
+        neuralFail = String(err.detail || err.error || "Neural voice unavailable.");
+      } catch (_) {
+        neuralFail = "Neural voice unavailable.";
       }
     }
-  } catch (_) {}
+  } catch (_) {
+    neuralFail = "Couldn't reach neural voice.";
+  }
   if (!playedNeural && window.speechSynthesis) {
-    state.textContent = "Speaking (system voice)";
-    await browserSpeak(cleaned);
+    state.textContent = "Windows voice — neural unavailable";
+    if (voicePill) voicePill.title = neuralFail || "Windows system voice";
+    const warnKey = "voxoryl.neuralWarned";
+    let spoken = cleaned;
+    try {
+      if (!sessionStorage.getItem(warnKey)) {
+        sessionStorage.setItem(warnKey, "1");
+        spoken = `Neural voice didn't connect, so this is the plain Windows voice. ${cleaned}`;
+      }
+    } catch (_) {}
+    await browserSpeak(spoken);
   }
   ignoreUntil = Date.now() + POST_SPEAK_COOLDOWN_MS;
   await sleep(POST_SPEAK_COOLDOWN_MS);
@@ -716,13 +813,16 @@ function browserSpeak(text) {
   const utter = new SpeechSynthesisUtterance(text);
   const voices = speechSynthesis.getVoices();
   const lang = (langSelect && langSelect.value) || "en";
+  const natural = (v) => /neural|natural|online/i.test(v.name || "");
   const preferred =
     (lang === "hi" &&
-      (voices.find((v) => /hi-IN/i.test(v.lang) && /male|madhur|hemant/i.test(v.name)) ||
+      (voices.find((v) => /hi-IN/i.test(v.lang) && natural(v)) ||
+        voices.find((v) => /hi-IN/i.test(v.lang) && /male|madhur|hemant/i.test(v.name)) ||
         voices.find((v) => /hi/i.test(v.lang)))) ||
-    voices.find((v) => /en-US/i.test(v.lang) && /Andrew|Brian|Guy|David|Natural/i.test(v.name)) ||
-    voices.find((v) => /en-IN/i.test(v.lang) && /Ravi|Prabhat|male/i.test(v.name)) ||
-    voices.find((v) => /en-GB/i.test(v.lang) && /Ryan|George|Thomas|male/i.test(v.name)) ||
+    voices.find((v) => /en-US/i.test(v.lang) && natural(v) && /Andrew|Brian|Guy|Christopher/i.test(v.name)) ||
+    voices.find((v) => natural(v) && /en/i.test(v.lang || "")) ||
+    voices.find((v) => /en-IN/i.test(v.lang) && /Prabhat|Ravi/i.test(v.name)) ||
+    voices.find((v) => /en-GB/i.test(v.lang) && /Ryan|George|Thomas/i.test(v.name)) ||
     voices.find((v) => (LANG_TO_SR[lang] || "en-US").slice(0, 2) === (v.lang || "").slice(0, 2));
   if (preferred) utter.voice = preferred;
   utter.lang = lang === "hi" ? "hi-IN" : preferred?.lang || "en-US";
@@ -746,9 +846,23 @@ function clearSilenceTimer() {
   }
 }
 
+function isFastActionUtterance(text) {
+  const t = String(text || "").toLowerCase();
+  if (!t) return false;
+  // Short PC verbs — commit sooner so Voxy acts instead of waiting.
+  return /\b(open|launch|start|khol|mute|unmute|volume|louder|quieter|brightness|dim|brighter|stop|cancel|pause|youtube|browser|chrome|notepad|calculator|spotify)\b/.test(
+    t
+  );
+}
+
 function scheduleCommit() {
   clearSilenceTimer();
-  silenceTimer = setTimeout(() => commitUtterance(), SILENCE_COMMIT_MS);
+  const preview =
+    (typeof VoxorylListen !== "undefined" && VoxorylListen.textOf
+      ? VoxorylListen.textOf(listenTurn)
+      : "") || "";
+  const ms = isFastActionUtterance(preview) ? SILENCE_FAST_MS : SILENCE_COMMIT_MS;
+  silenceTimer = setTimeout(() => commitUtterance(), ms);
 }
 
 async function commitUtterance() {
@@ -757,8 +871,7 @@ async function commitUtterance() {
   if (Date.now() < ignoreUntil) return;
   if (phase === "speaking" || phase === "thinking" || phase === "acting") return;
 
-  let text = pendingText.trim();
-  pendingText = "";
+  let text = VoxorylListen.takeUtterance(listenTurn);
   if (!text) return;
   if (isEcho(text)) {
     heard.textContent = "(ignored speaker echo)";
@@ -781,8 +894,47 @@ async function commitUtterance() {
     onWakeDetected();
   }
 
-  // Optional Parakeet/Whisper re-transcription for accuracy (includes pre-roll chunks)
-  if (useAccurateAsr && (mediaChunks.length || mediaPreRoll.length)) {
+  // Fire realtime L0-R early (stop/mute/volume) — zero LLM, no wait on ask.
+  try {
+    const rt = await fetch(apiUrl("/api/realtime/final"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, confidence: 1 }),
+    }).then((r) => r.json());
+    if (rt && rt.ok && (rt.mode === "l0r" || rt.handled)) {
+      const cmd = String(rt.cmd || rt.l0r || "").toUpperCase();
+      // Wake-only / listen → stay in mic; action cmds → done, ready for next.
+      if (cmd === "WAKE" || cmd === "LISTEN") {
+        setPhase("listening", "Listening");
+        return;
+      }
+      if (
+        [
+          "STOP",
+          "CANCEL",
+          "QUIET",
+          "SLEEP",
+          "VOL_MUTE",
+          "VOL_UP",
+          "VOL_DOWN",
+          "BRIGHT_UP",
+          "BRIGHT_DOWN",
+          "PAUSE",
+          "RESUME",
+        ].includes(cmd)
+      ) {
+        setPhase("idle", cmd === "STOP" || cmd === "CANCEL" ? "Stopped" : "Done");
+        if (wantContinuous && !stopRequested) armWakeListen();
+        return;
+      }
+    }
+  } catch (_) {
+    /* fall through to full ask */
+  }
+
+  // Skip slow accurate ASR for obvious PC actions — browser transcript is enough.
+  const skipAccurate = isFastActionUtterance(text);
+  if (useAccurateAsr && !skipAccurate && (mediaChunks.length || mediaPreRoll.length)) {
     setPhase("thinking", "Transcribing…");
     hardMuteMic();
     try {
@@ -806,6 +958,9 @@ async function commitUtterance() {
     } catch (_) {
       /* keep browser transcript */
     }
+  } else {
+    mediaChunks = [];
+    mediaPreRoll = [];
   }
 
   // Debug: show raw heard text (full agent input — no wake/filler strip client-side)
@@ -825,7 +980,7 @@ async function askVoxoryl(message) {
   const resumeAfter = wantContinuous && !stopRequested && !councilMode;
   hardMuteMic();
   clearSilenceTimer();
-  pendingText = "";
+  VoxorylListen.resetTurn(listenTurn);
 
   heard.textContent = message;
   appendLocalBubble("user", message);
@@ -872,12 +1027,12 @@ async function askVoxoryl(message) {
       state.textContent = "Speaking";
       await speakText(spoken);
     } else {
-      // Pure action success — stay silent (no preference / memory bubbles)
-      state.textContent = "Done";
+      // Pure action success — leave Working immediately, no spoken essay
+      setPhase("idle", "Idle");
     }
     refreshChat();
     if ((resumeAfter || (silentAction && wantContinuous)) && !stopRequested) {
-      await resumeListeningAfterTurn();
+      await resumeListeningAfterTurn(silentAction ? { immediate: true } : undefined);
     } else {
       releaseMicMute();
       setPhase("idle", silentAction ? "Done" : "Idle");
@@ -887,7 +1042,7 @@ async function askVoxoryl(message) {
     const msg = String(err && err.message ? err.message : err);
     const friendly =
       /failed to fetch|networkerror|load failed/i.test(msg)
-        ? "Can't reach the Voxoryl server. Start it with scripts\\start-windows.ps1 (use port 3848 if 3847 is busy)."
+        ? "Can't reach the Voxy server. Start it with scripts\\start-windows.ps1 (use port 3848 if 3847 is busy)."
         : msg;
     appendLocalBubble("assistant", `I hit a snag: ${friendly}`);
     await speakText(`I hit a snag: ${friendly}`);
@@ -958,8 +1113,15 @@ async function startMediaCapture() {
   if (!navigator.mediaDevices?.getUserMedia) return;
   const onChunk = (e) => {
     if (!e.data || !e.data.size) return;
-    // Continuous buffer: keep a short pre-roll ring, then grow utterance chunks
-    if (!pendingText) {
+    // Local always-on ASR needs the FULL utterance, not a 500ms preroll ring.
+    if (localListenMode) {
+      mediaChunks.push(e.data);
+      // Cap ~12s so memory stays bounded during ambient listen
+      while (mediaChunks.length > 48) mediaChunks.shift();
+      return;
+    }
+    // Web Speech + accurate ASR: keep a short pre-roll ring, then grow utterance chunks
+    if (!VoxorylListen.textOf(listenTurn)) {
       mediaPreRoll.push(e.data);
       while (mediaPreRoll.length > MEDIA_PREROLL_MAX_CHUNKS) mediaPreRoll.shift();
     } else {
@@ -1015,6 +1177,188 @@ function stopMediaCapture(clearChunks = true) {
     mediaChunks = [];
     mediaPreRoll = [];
   }
+  stopLocalVad();
+}
+
+let localVadCtx = null;
+let localVadAnalyser = null;
+let localVadRaf = 0;
+let localSpeechActive = false;
+let localSpeechStartedAt = 0;
+let localLastLoudAt = 0;
+let localFlushBusy = false;
+
+function stopLocalVad() {
+  if (localListenTimer) {
+    clearTimeout(localListenTimer);
+    localListenTimer = null;
+  }
+  if (localVadRaf) {
+    cancelAnimationFrame(localVadRaf);
+    localVadRaf = 0;
+  }
+  try {
+    if (localVadCtx) localVadCtx.close();
+  } catch (_) {}
+  localVadCtx = null;
+  localVadAnalyser = null;
+  localSpeechActive = false;
+  localSpeechStartedAt = 0;
+  localLastLoudAt = 0;
+}
+
+function localRms() {
+  if (!localVadAnalyser) return 0;
+  const buf = new Uint8Array(localVadAnalyser.fftSize);
+  localVadAnalyser.getByteTimeDomainData(buf);
+  let sum = 0;
+  for (let i = 0; i < buf.length; i++) {
+    const v = (buf[i] - 128) / 128;
+    sum += v * v;
+  }
+  return Math.sqrt(sum / buf.length);
+}
+
+function startLocalVad() {
+  stopLocalVad();
+  if (!mediaStream) return;
+  try {
+    localVadCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = localVadCtx.createMediaStreamSource(mediaStream);
+    localVadAnalyser = localVadCtx.createAnalyser();
+    localVadAnalyser.fftSize = 2048;
+    src.connect(localVadAnalyser);
+    if (localVadCtx.state === "suspended") localVadCtx.resume().catch(() => {});
+  } catch (_) {
+    localVadAnalyser = null;
+  }
+  const SPEECH_RMS = 0.012; // WebView2 levels are often quiet
+  const tick = () => {
+    localVadRaf = 0;
+    if (stopRequested || micMuted || !listening || !localListenMode) return;
+    if (phase === "thinking" || phase === "acting" || phase === "speaking") {
+      localVadRaf = requestAnimationFrame(tick);
+      return;
+    }
+    const rms = localRms();
+    const loud = rms > SPEECH_RMS;
+    const now = Date.now();
+    if (loud) {
+      localLastLoudAt = now;
+      if (!localSpeechActive) {
+        localSpeechActive = true;
+        localSpeechStartedAt = now;
+        // Keep a little lead-in already in mediaChunks; don't wipe the buffer
+      }
+    } else if (localSpeechActive && now - localLastLoudAt >= 900) {
+      const spokeMs = now - localSpeechStartedAt;
+      localSpeechActive = false;
+      if (spokeMs >= 280) flushLocalUtterance("vad");
+    }
+    if (localSpeechActive && now - localSpeechStartedAt > 7000) {
+      localSpeechActive = false;
+      flushLocalUtterance("max_len");
+    }
+    localVadRaf = requestAnimationFrame(tick);
+  };
+  localVadRaf = requestAnimationFrame(tick);
+
+  // Backup: if VAD misses quiet speech, periodically flush recent audio looking for "Voxy"
+  localListenTimer = setInterval(() => {
+    if (stopRequested || micMuted || !listening || !localListenMode) return;
+    if (phase === "thinking" || phase === "acting" || phase === "speaking") return;
+    if (localSpeechActive || localFlushBusy) return;
+    if (mediaChunks.length >= 8) flushLocalUtterance("roll");
+  }, 2200);
+}
+
+async function flushLocalUtterance(reason) {
+  if (localFlushBusy || stopRequested || micMuted) return;
+  const all = mediaChunks.slice();
+  if (!all.length) return;
+  // Keep a short tail for overlap so we don't clip the wake word on roll flushes
+  const keepTail = reason === "roll" ? all.slice(-4) : [];
+  mediaChunks = keepTail;
+  mediaPreRoll = [];
+  const blob = new Blob(all, { type: "audio/webm" });
+  if (blob.size < 2500) return;
+  localFlushBusy = true;
+  try {
+    const fd = new FormData();
+    fd.append("file", blob, "listen.webm");
+    const lang = (langSelect && langSelect.value) || "en";
+    const res = await fetch(apiUrl(`/api/transcribe?language=${encodeURIComponent(lang)}`), {
+      method: "POST",
+      body: fd,
+    });
+    const data = await res.json();
+    const text = String((data && data.text) || "").trim();
+    if (!text) {
+      diagClient("client_heard", { detail: "(empty)", source: "local_asr", reason: reason || "" });
+      return;
+    }
+    diagClient("client_heard", {
+      detail: text.slice(0, 160),
+      source: "local_asr",
+      reason: reason || "",
+      backend: data.backend || "",
+    });
+    if (isEcho(text)) return;
+    const wakeHit = hasWakePhrase(text);
+    if (wakeHit) {
+      diagClient("wake_hit", { detail: text.slice(0, 120), source: "local_asr" });
+      onWakeDetected();
+    }
+    // Ambient: ignore chatter without Voxy. Mic-tap (wakeOnlyMode false) accepts any phrase.
+    if (wakeOnlyMode && !wakeHit) return;
+    VoxorylListen.resetTurn(listenTurn);
+    VoxorylListen.noteResult(listenTurn, text, "");
+    if (voiceHintBtn) {
+      voiceHintBtn.textContent = text.length > 72 ? `${text.slice(0, 72)}…` : text;
+    }
+    if (heard) heard.textContent = text;
+    await commitUtterance();
+  } catch (e) {
+    diagClient("mic_error", { detail: "local_asr_fail", error: String(e && e.message || e) });
+  } finally {
+    localFlushBusy = false;
+  }
+}
+
+async function startLocalListen(fromResume = false) {
+  if (listening || micMuted) return;
+  if (Date.now() < ignoreUntil) {
+    setTimeout(() => {
+      if (!stopRequested && !micMuted) startLocalListen(fromResume);
+    }, Math.max(0, ignoreUntil - Date.now()) + 40);
+    return;
+  }
+  stopRequested = false;
+  localListenMode = true;
+  listening = true;
+  hasStartedOnce = true;
+  wakeArmed = true;
+  if (wakeOnlyMode) {
+    if (phase !== "idle" || (statusPillLabel && statusPillLabel.textContent !== "Say Hey Voxy")) {
+      setPhase("idle", "Say Hey Voxy");
+    }
+  } else if (phase !== "listening") {
+    setPhase("listening", "Listening");
+  }
+  await startMediaCapture();
+  if (!mediaStream || !mediaRecorder) {
+    listening = false;
+    setPhase("idle", "Mic permission needed");
+    diagClient("mic_error", { detail: "local_asr_no_stream" });
+    return;
+  }
+  startLocalVad();
+  diagClient("mic_start", { wakeOnlyMode, mode: "local_asr", fromResume: !!fromResume });
+}
+
+function preferLocalListen() {
+  // Local Parakeet/Whisper is the primary mic — Web Speech network errors are useless in WebView2
+  return localListenMode || asrAvailable;
 }
 
 function scheduleListenRecover(reason) {
@@ -1024,37 +1368,53 @@ function scheduleListenRecover(reason) {
     if (stopRequested || micMuted) return;
     if (wantContinuous && (phase === "listening" || phase === "idle")) {
       listening = false;
-      startListen(true);
+      if (preferLocalListen() || /network/i.test(String(reason || ""))) {
+        localListenMode = true;
+        startLocalListen(true);
+        return;
+      }
+      startListen(true, true);
     } else if (phase === "listening") {
       setPhase("idle", reason ? `Mic: ${reason}` : "Mic stopped");
     }
   }, 400);
 }
 
-function startListen(fromResume = false) {
+function startListen(fromResume = false, keepUtterance = false) {
+  if (preferLocalListen() || (!SpeechRecognition && asrAvailable)) {
+    startLocalListen(fromResume);
+    return;
+  }
   if (!SpeechRecognition) {
+    if (asrAvailable) {
+      localListenMode = true;
+      startLocalListen(fromResume);
+      return;
+    }
     setPhase("idle", "Speech unsupported — type below");
     return;
   }
   if (micMuted) {
     // Never show Listening while muted — retry after mute clears
     setTimeout(() => {
-      if (!stopRequested && !micMuted) startListen(fromResume);
+      if (!stopRequested && !micMuted) startListen(fromResume, keepUtterance);
     }, 120);
     return;
   }
   if (Date.now() < ignoreUntil) {
     const wait = Math.max(0, ignoreUntil - Date.now());
     setTimeout(() => {
-      if (!stopRequested && !micMuted) startListen(fromResume);
+      if (!stopRequested && !micMuted) startListen(fromResume, keepUtterance);
     }, wait + 50);
     return;
   }
   if (listening) return;
   stopRequested = false;
   stopSpeechPlayback();
-  pendingText = "";
-  clearSilenceTimer();
+  // Recognizer restart (WebView2 fires onend mid-command) must not drop the utterance.
+  const kept = VoxorylListen.prepareRestart(listenTurn, keepUtterance);
+  if (!keepUtterance) clearSilenceTimer();
+  else if (kept) scheduleCommit();
 
   if (!recognition) {
     recognition = new SpeechRecognition();
@@ -1074,30 +1434,39 @@ function startListen(fromResume = false) {
         else interim += t;
       }
       // Keep unstable partials visible — don't trim leading words from display/agent buffer
-      const display = (pendingText + " " + finals + " " + interim).trim();
+      const display = VoxorylListen.preview(listenTurn, finals, interim);
       heard.textContent = display;
+      if (display && display.trim()) {
+        diagClient("heard", { detail: display.slice(0, 120) });
+      }
 
       // Partial/final wake → Listening (unmute + capture following command)
-      if (hasWakePhrase(display) || hasWakePhrase(finals) || hasWakePhrase(interim)) {
+      const wakeHit =
+        hasWakePhrase(display) || hasWakePhrase(finals) || hasWakePhrase(interim);
+      if (wakeHit) {
+        diagClient("wake_hit", { detail: display.slice(0, 120) });
         onWakeDetected();
       }
 
       // Ambient wake-only mode: ignore non-wake speech until Hey Voxy
-      if (wakeOnlyMode && !hasWakePhrase(display)) {
+      if (wakeOnlyMode && !wakeHit && !hasWakePhrase(display)) {
         return;
       }
 
       if (finals.trim()) {
         const chunk = finals.trim();
-        if (isEcho(chunk) || isEcho(pendingText + " " + chunk)) {
+        if (isEcho(chunk) || isEcho(VoxorylListen.preview(listenTurn, chunk, ""))) {
           heard.textContent = "(ignored speaker echo)";
           return;
         }
-        pendingText = (pendingText + " " + chunk).trim();
-        // Don't send yet — wait for silence so full compound sentences land
-        scheduleCommit();
-      } else if (interim.trim()) {
-        // Keep extending silence window while user is still talking
+      }
+      // Finals AND interims — WebView2 often never sets isFinal while the mic stays open
+      VoxorylListen.noteResult(listenTurn, finals, interim);
+      if (voiceHintBtn && phase === "listening") {
+        const heardNow = VoxorylListen.textOf(listenTurn);
+        if (heardNow) voiceHintBtn.textContent = heardNow.length > 72 ? `${heardNow.slice(0, 72)}…` : heardNow;
+      }
+      if ((finals && finals.trim()) || (interim && interim.trim())) {
         scheduleCommit();
       }
     };
@@ -1105,13 +1474,34 @@ function startListen(fromResume = false) {
       const err = (ev && ev.error) || "";
       if (micMuted || stopRequested) return;
       if (err === "aborted") return;
+      diagClient("mic_error", { detail: err || "unknown", error: err });
       if (err === "no-speech") {
-        if (wantContinuous && phase === "listening") {
+        // Wake arm uses phase idle + label — still restart continuous recognizer
+        if (wantContinuous && (phase === "listening" || wakeOnlyMode)) {
           try {
             recognition.start();
           } catch (_) {}
         }
         return;
+      }
+      if (err === "not-allowed") {
+        listening = false;
+        setPhase("idle", "Mic permission blocked");
+        return;
+      }
+      if (err === "network") {
+        networkMicFails += 1;
+        listening = false;
+        try {
+          recognition && recognition.abort();
+        } catch (_) {}
+        // Browser Web Speech is dead in WebView2 offline / blocked — go local ASR
+        if (asrAvailable || networkMicFails >= 1) {
+          localListenMode = true;
+          setPhase("idle", "Say Hey Voxy");
+          startLocalListen(true);
+          return;
+        }
       }
       listening = false;
       if (wantContinuous) {
@@ -1159,26 +1549,29 @@ function startListen(fromResume = false) {
   listening = true;
   hasStartedOnce = true;
   wakeArmed = true;
-  // Only now claim Listening — mic is about to start
+  // Only update chrome when needed — repeated setPhase on restart was flickering the caption.
   if (wakeOnlyMode) {
-    setPhase("idle", "Say Hey Voxy");
-  } else {
+    if (phase !== "idle" || (statusPillLabel && statusPillLabel.textContent !== "Say Hey Voxy")) {
+      setPhase("idle", "Say Hey Voxy");
+    }
+  } else if (phase !== "listening") {
     setPhase("listening", "Listening");
   }
   if (useAccurateAsr) startMediaCapture();
   try {
     recognition.start();
+    diagClient("mic_start", { wakeOnlyMode, lang: recognition.lang });
   } catch (_) {
     // already started
     listening = true;
-    if (!wakeOnlyMode) setPhase("listening", "Listening");
+    if (!wakeOnlyMode && phase !== "listening") setPhase("listening", "Listening");
   }
 }
 
 function armWakeListen() {
   /** Ambient listen for wake phrase when Idle but mic permission / prior Start exists. */
   if (stopRequested || micMuted) return;
-  if (!SpeechRecognition) return;
+  if (!SpeechRecognition && !asrAvailable && !localListenMode) return;
   if (listening || phase === "listening" || phase === "speaking" || phase === "thinking" || phase === "acting") {
     return;
   }
@@ -1201,7 +1594,7 @@ function stopListen() {
     clearTimeout(listenRecoverTimer);
     listenRecoverTimer = null;
   }
-  pendingText = "";
+  VoxorylListen.resetTurn(listenTurn);
   try {
     recognition && recognition.abort();
   } catch (_) {
@@ -1322,6 +1715,8 @@ async function probeAsr() {
       if (asrAvailable) {
         accurateMic.checked = true;
         useAccurateAsr = true;
+        // Prefer local Parakeet/Whisper over flaky Web Speech in WebView2
+        localListenMode = true;
       }
     }
   } catch (_) {
@@ -1388,19 +1783,24 @@ async function runBoot() {
         return;
       }
 
-      if (!lastStatus.ollama) {
+      const cloudReady =
+        !!(lastStatus.cloud_ready || lastStatus.inference?.cloud_ready) &&
+        String(lastStatus.inference_mode || lastStatus.inference?.mode || "") === "cloud";
+
+      // Cloud brain does not need Ollama online to finish boot.
+      if (!lastStatus.ollama && !cloudReady) {
         setBootPhase("Waking Ollama…", 42);
         await sleep(500);
         continue;
       }
 
-      if (lastStatus.model_installed === false) {
+      if (lastStatus.ollama && lastStatus.model_installed === false && !cloudReady) {
         setBootPhase("Loading model…", 68);
         await sleep(550);
         continue;
       }
 
-      setBootPhase("Almost ready…", 86);
+      setBootPhase(cloudReady && !lastStatus.ollama ? "Cloud ready…" : "Almost ready…", 86);
       applyInferenceUI(lastStatus.inference || lastStatus);
       await refreshInference();
       await refreshChat();
@@ -1414,7 +1814,7 @@ async function runBoot() {
 
     if (!sawApi) {
       showBootError(
-        "Couldn't reach the Voxoryl server. Leave this window open and click Retry, or launch again from the Desktop Voxoryl icon."
+        "Couldn't reach the Voxy server. Leave this window open and click Retry, or launch again from the Desktop Voxy icon."
       );
     } else if (fastBoot && sawApi) {
       await refreshChat();
@@ -1422,7 +1822,11 @@ async function runBoot() {
       finishBoot();
       bootRunning = false;
       return;
-    } else if (lastStatus && !lastStatus.ollama) {
+    } else if (
+      lastStatus &&
+      !lastStatus.ollama &&
+      !(lastStatus.cloud_ready || lastStatus.inference?.cloud_ready)
+    ) {
       showBootError(
         "Server is up, but Ollama isn't responding. Start Ollama, then click Retry."
       );

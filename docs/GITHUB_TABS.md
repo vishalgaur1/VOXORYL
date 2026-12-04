@@ -64,4 +64,6 @@ gh project create --owner vishalgaur1 --title VOXORYL
 - Repo: https://github.com/vishalgaur1/VOXORYL  
 - Wiki: https://github.com/vishalgaur1/VOXORYL/wiki  
 - Pages: https://vishalgaur1.github.io/VOXORYL/  
+- Portfolio: https://vishalgaur1.github.io/VOXORYL/portfolio/  
+
 - Releases: https://github.com/vishalgaur1/VOXORYL/releases  

@@ -358,12 +358,18 @@ async def stream_ollama(
     num_predict: int = 220,
     num_ctx: int = 4096,
 ) -> AsyncIterator[str]:
+    try:
+        from voxoryl.ollama_runtime import ensure_single_slot
+
+        await ensure_single_slot(model)
+    except Exception:
+        pass
     payload = {
         "model": model,
         "messages": messages,
         "stream": True,
         "think": False,
-        "keep_alive": "30m",
+        "keep_alive": "3m",
         "options": {
             "temperature": temperature,
             "num_ctx": num_ctx,

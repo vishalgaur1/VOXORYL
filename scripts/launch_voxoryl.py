@@ -160,7 +160,8 @@ def apply_voxoryl_hwnd_icons(icon_path: Path) -> None:
                 return True
             buf = ctypes.create_unicode_buffer(length + 1)
             GetWindowTextW(hwnd, buf, length + 1)
-            if "VOXORYL" not in (buf.value or "").upper():
+            title_u = (buf.value or "").upper()
+            if "VOXY" not in title_u and "VOXORYL" not in title_u:
                 return True
             if h_small:
                 SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_small)
@@ -231,7 +232,8 @@ def apply_voxoryl_light_caption(*, console: bool = False) -> None:
                 return True
             buf = ctypes.create_unicode_buffer(length + 1)
             GetWindowTextW(hwnd, buf, length + 1)
-            if "VOXORYL" not in (buf.value or "").upper():
+            title_u = (buf.value or "").upper()
+            if "VOXY" not in title_u and "VOXORYL" not in title_u:
                 return True
             # Prefer light chrome over dark title bar.
             DwmSetWindowAttribute(
@@ -258,7 +260,7 @@ def apply_voxoryl_light_caption(*, console: bool = False) -> None:
 
         EnumWindows(_enum, 0)
         if painted and console:
-            _log(f"Light caption applied to {painted} VOXORYL window(s)", console=console)
+            _log(f"Light caption applied to {painted} Voxy window(s)", console=console)
     except Exception as exc:
         if console:
             _log(f"Light caption skipped: {exc}", console=console)
@@ -497,7 +499,7 @@ def _run_native_widget(port: int, *, console: bool) -> bool:
         # pywebview 6.x: icon is on start(), not create_window. Without it, WinForms
         # extracts the icon from sys.executable (pythonw.exe → generic Python snakes).
         webview.create_window(
-            title="VOXORYL",
+            title="Voxy",
             url=url,
             width=460,
             height=780,
@@ -820,7 +822,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--native",
         action="store_true",
-        help="Open widget in a native pywebview window (title VOXORYL; falls back to Edge --app)",
+        help="Open widget in a native pywebview window (title Voxy; falls back to Edge --app)",
     )
     ap.add_argument(
         "--browser-widget",

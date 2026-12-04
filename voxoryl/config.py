@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     # Dual-model routing: tiny model for greetings / snappy chat; main for real work.
     # VOXORYL_MAIN_MODEL overrides OLLAMA_MODEL when set; otherwise OLLAMA_MODEL is main.
     voxoryl_main_model: str = ""
-    voxoryl_fast_model: str = "qwen2.5:0.5b"
+    voxoryl_fast_model: str = "qwen2.5:1.5b"
     # Local (Ollama) vs Cloud (free streaming APIs). Widget can override → data/inference.json
     voxoryl_inference_mode: str = "local"  # local | cloud
     voxoryl_cloud_provider: str = "groq"  # groq | gemini | openrouter | nvidia
@@ -82,7 +82,7 @@ class Settings(BaseSettings):
     # Speech-to-text (accurate mic). Parakeet = Hex-style engine; whisper = fallback/Hindi
     asr_backend: str = "auto"  # auto | parakeet | whisper
     asr_model: str = "nemo-parakeet-tdt-0.6b-v3"
-    whisper_model: str = "small"
+    whisper_model: str = "base"  # fast local fallback (tiny/base); Parakeet is primary
 
     # Optional SMTP for approved outreach sends
     smtp_host: str = ""

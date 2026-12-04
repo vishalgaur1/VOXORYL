@@ -15,10 +15,23 @@ class OllamaError(RuntimeError):
     pass
 
 
+def _single_model_mode() -> bool:
+    """One resident chat model — no fast/main swap thrashing 6GB VRAM."""
+    raw = (os.getenv("VOXORYL_SINGLE_MODEL") or "").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    # Default on for typical laptop VRAM budgets
+    return True
+
+
 def resolve_chat_model(*, tier: ModelTier = "main", model: str | None = None) -> str:
     """Pick Ollama tag for this call. Explicit model wins; else fast vs main."""
     if model and model.strip():
         return model.strip()
+    if _single_model_mode():
+        return settings.main_model
     if tier == "fast":
         return settings.fast_model
     return settings.main_model
@@ -135,17 +148,32 @@ async def chat_local(
             user = next((m["content"] for m in reversed(messages) if m.get("role") == "user"), "")
             return f"[mock] Understood: {user[:240]}"
 
-    # Fast tier: tiny context + short reply so 0.5B stays snappy
+    # Fast tier: tiny context + short reply so the small model stays snappy
     if tier == "fast":
         pred = num_predict if num_predict is not None else 96
         ctx = num_ctx if num_ctx is not None else 2048
         req_timeout = timeout if timeout is not None else 45.0
-        alive = keep_alive if keep_alive is not None else "30m"
+        alive = keep_alive if keep_alive is not None else "3m"
     else:
         pred = num_predict if num_predict is not None else 220
         ctx = num_ctx if num_ctx is not None else (4096 if len(messages) < 6 else 8192)
         req_timeout = timeout if timeout is not None else 180.0
-        alive = keep_alive if keep_alive is not None else "30m"
+        alive = keep_alive if keep_alive is not None else "3m"
+
+    # One model in VRAM — unload vision/embed/other chat before this call.
+    try:
+        from voxoryl.ollama_runtime import ensure_single_slot
+
+        await ensure_single_slot(chosen)
+    except Exception:
+        pass
+
+    try:
+        from voxoryl.diag_log import step as diag_step
+
+        diag_step("llm_call", model=chosen, tier=tier, kind=kind, detail=f"ctx={ctx} predict={pred}")
+    except Exception:
+        pass
 
     payload = {
         "model": chosen,

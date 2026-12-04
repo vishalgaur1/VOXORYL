@@ -170,7 +170,7 @@ def _transcribe_file(path: Path, *, language: str | None = None) -> tuple[str, s
         segments, _info = model.transcribe(
             str(path),
             language=lang,
-            beam_size=5,
+            beam_size=1,  # fast ambient listen; accuracy still fine for commands
             vad_filter=True,
             condition_on_previous_text=False,
         )
