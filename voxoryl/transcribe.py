@@ -179,6 +179,79 @@ def _transcribe_file(path: Path, *, language: str | None = None) -> tuple[str, s
     return str(result.get("text") or "").strip(), backend
 
 
+def _resolve_ffmpeg() -> str | None:
+    """Prefer system ffmpeg; fall back to imageio-ffmpeg's bundled binary (Windows-friendly)."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+async def _to_wav16k(raw_path: Path, wav_path: Path) -> Path:
+    """Decode browser MediaRecorder webm/ogg/mp4 into 16 kHz mono WAV for Parakeet/Whisper."""
+    ffmpeg = _resolve_ffmpeg()
+    if ffmpeg:
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg,
+            "-y",
+            "-i",
+            str(raw_path),
+            "-vn",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            str(wav_path),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.wait()
+        if wav_path.exists() and wav_path.stat().st_size > 44:
+            return wav_path
+
+    # PyAV fallback when ffmpeg binary is missing/broken
+    try:
+        import av  # type: ignore
+
+        def _decode() -> None:
+            container = av.open(str(raw_path))
+            resampler = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=16000)
+            chunks: list[bytes] = []
+            stream = next((s for s in container.streams if s.type == "audio"), None)
+            if stream is None:
+                return
+            for frame in container.decode(stream):
+                for rf in resampler.resample(frame) or []:
+                    arr = rf.to_ndarray()
+                    chunks.append(arr.tobytes())
+            for rf in resampler.resample(None) or []:
+                chunks.append(rf.to_ndarray().tobytes())
+            pcm = b"".join(chunks)
+            if not pcm:
+                return
+            import wave
+
+            with wave.open(str(wav_path), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(16000)
+                w.writeframes(pcm)
+
+        await asyncio.to_thread(_decode)
+        if wav_path.exists() and wav_path.stat().st_size > 44:
+            return wav_path
+    except Exception:
+        pass
+    return raw_path
+
+
 async def transcribe_bytes(data: bytes, *, filename: str = "audio.webm", language: str = "en") -> dict[str, Any]:
     status = asr_status()
     if not status.get("ok"):
@@ -190,25 +263,23 @@ async def transcribe_bytes(data: bytes, *, filename: str = "audio.webm", languag
     wav_path = tmp_dir / "in.wav"
     try:
         raw_path.write_bytes(data)
-        ffmpeg = shutil.which("ffmpeg")
-        path_for_model = raw_path
-        if ffmpeg and suffix.lower() not in {".wav", ".mp3", ".flac"}:
-            proc = await asyncio.create_subprocess_exec(
-                ffmpeg,
-                "-y",
-                "-i",
-                str(raw_path),
-                "-ar",
-                "16000",
-                "-ac",
-                "1",
-                str(wav_path),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await proc.wait()
-            if wav_path.exists():
-                path_for_model = wav_path
+        path_for_model: Path = raw_path
+        if suffix.lower() not in {".wav", ".flac"}:
+            path_for_model = await _to_wav16k(raw_path, wav_path)
+        elif suffix.lower() == ".wav":
+            # Ensure 16k mono when ffmpeg is available; otherwise pass through
+            converted = await _to_wav16k(raw_path, wav_path)
+            if converted != raw_path:
+                path_for_model = converted
+
+        # Guard: Parakeet expects RIFF/WAV (or formats onnx-asr can sniff). Refuse raw webm.
+        head = path_for_model.read_bytes()[:4]
+        if path_for_model.suffix.lower() != ".wav" and head != b"RIFF":
+            return {
+                "ok": False,
+                "error": "audio_decode_failed",
+                "speak": "Couldn't decode mic audio — install failed or clip too short.",
+            }
 
         text, backend = await asyncio.to_thread(
             _transcribe_file, path_for_model, language=language or "en"

@@ -519,6 +519,40 @@ body.is-ready .shell {
 .orb-stage:has(.orb.listening) .phase-wave,
 .orb-stage:has(.orb.speaking) .phase-wave { opacity: 0.85; }
 
+/* Live speech line — one scrolling line between Idle/Listening and Speak naturally */
+.live-transcript {
+  position: relative;
+  z-index: 1;
+  width: min(92%, 320px);
+  min-height: 1.25em;
+  margin: 0.15rem auto 0.35rem;
+  padding: 0 0.75rem;
+  font-family: var(--font-body, "Segoe UI", system-ui, sans-serif);
+  font-size: 0.84rem;
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: 0.01em;
+  color: #4a5a78;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: clip;
+  opacity: 0;
+  mask-image: linear-gradient(90deg, transparent 0%, #000 12%, #000 88%, transparent 100%);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 12%, #000 88%, transparent 100%);
+  transition: opacity 220ms ease;
+}
+.live-transcript.is-active {
+  opacity: 1;
+}
+.live-transcript.is-tick {
+  animation: live-transcript-tick 280ms ease;
+}
+@keyframes live-transcript-tick {
+  from { opacity: 0.45; transform: translateY(2px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
 /* Voice pill */
 .voice-block {
   flex: 0 0 auto;

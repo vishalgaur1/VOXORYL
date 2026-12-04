@@ -38,6 +38,7 @@ const statusPill = document.getElementById("statusPill");
 const statusPillLabel = document.getElementById("statusPillLabel");
 const micBtn = document.getElementById("micBtn");
 const voiceHintBtn = document.getElementById("voiceHintBtn");
+const liveTranscript = document.getElementById("liveTranscript");
 const keyboardBtn = document.getElementById("keyboardBtn");
 const voicePill = document.getElementById("voicePill");
 const typeForm = document.getElementById("typeForm");
@@ -430,6 +431,26 @@ function phaseDisplayLabel(next, label) {
   return "Idle";
 }
 
+function setLiveTranscript(text) {
+  if (!liveTranscript) return;
+  const t = String(text || "").replace(/\s+/g, " ").trim();
+  if (!t) {
+    liveTranscript.textContent = "";
+    liveTranscript.classList.remove("is-active", "is-tick");
+    return;
+  }
+  // One visual line: older words fade off the left as speech continues
+  const max = 52;
+  const shown = t.length > max ? `…${t.slice(-(max - 1))}` : t;
+  if (liveTranscript.textContent === shown) return;
+  liveTranscript.textContent = shown;
+  liveTranscript.classList.add("is-active");
+  liveTranscript.classList.remove("is-tick");
+  // retrigger tick animation
+  void liveTranscript.offsetWidth;
+  liveTranscript.classList.add("is-tick");
+}
+
 function syncStatusChrome(next, displayLabel) {
   const pillPhase = next === "acting" ? "thinking" : next;
   if (statusPill) statusPill.dataset.phase = pillPhase;
@@ -450,6 +471,14 @@ function syncStatusChrome(next, displayLabel) {
           : next === "speaking"
             ? "Speaking…"
             : "Speak naturally...";
+  }
+  if (next === "idle" || next === "speaking") {
+    // Keep last heard briefly during speaking; clear when truly idle after a beat
+    if (next === "idle") {
+      setTimeout(() => {
+        if (phase === "idle") setLiveTranscript("");
+      }, 1800);
+    }
   }
 }
 
@@ -1303,6 +1332,7 @@ async function flushLocalUtterance(reason) {
       reason: reason || "",
       backend: data.backend || "",
     });
+    setLiveTranscript(text);
     if (isEcho(text)) return;
     const wakeHit = hasWakePhrase(text);
     if (wakeHit) {
@@ -1462,8 +1492,9 @@ function startListen(fromResume = false, keepUtterance = false) {
       }
       // Finals AND interims — WebView2 often never sets isFinal while the mic stays open
       VoxorylListen.noteResult(listenTurn, finals, interim);
+      const heardNow = VoxorylListen.textOf(listenTurn);
+      if (heardNow) setLiveTranscript(heardNow);
       if (voiceHintBtn && phase === "listening") {
-        const heardNow = VoxorylListen.textOf(listenTurn);
         if (heardNow) voiceHintBtn.textContent = heardNow.length > 72 ? `${heardNow.slice(0, 72)}…` : heardNow;
       }
       if ((finals && finals.trim()) || (interim && interim.trim())) {

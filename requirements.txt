@@ -17,4 +17,5 @@ python-multipart==0.0.20
 onnx-asr[cpu,hub]>=0.7.0
 onnxruntime>=1.20.0
 huggingface-hub>=0.30.0
+imageio-ffmpeg>=0.5.1
 pywebview>=5.0
