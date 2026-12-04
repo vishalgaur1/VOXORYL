@@ -166,6 +166,9 @@ async def lifespan(_: FastAPI):
                 def _load() -> None:
                     try:
                         choice = _pick_backend("en")
+                        # Groq needs no local model warm-up
+                        if choice == "groq":
+                            return
                         if choice == "parakeet":
                             _load_parakeet()
                         else:

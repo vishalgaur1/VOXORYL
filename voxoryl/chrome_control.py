@@ -522,7 +522,18 @@ _ORDINAL_MAP: dict[str, int] = {
 
 
 def _wants_youtube(message: str) -> bool:
-    return "youtube" in (message or "").lower()
+    low = (message or "").lower()
+    if "youtube" in low or "youtu.be" in low:
+        return True
+    # Parakeet sometimes writes Russian "ютуб" / mixed "ютуb"
+    if any(tok in (message or "").lower() for tok in ("ютуб", "ютьюб", "ютуb", "ю туб")):
+        return True
+    try:
+        from voxoryl.speech_normalizer import sanitize_app_names
+
+        return "youtube" in sanitize_app_names(message or "").lower()
+    except Exception:
+        return False
 
 
 def parse_video_ordinal(message: str) -> int | None:
@@ -572,6 +583,183 @@ def _wants_play_video(message: str) -> bool:
 def _wants_play_first_video(message: str) -> bool:
     """Backward-compatible alias — true for any play-nth ordinal (not only first)."""
     return _wants_play_video(message)
+
+
+def wants_media_transport(message: str) -> bool:
+    """Play/pause/resume the *current* video (not play-nth ordinal)."""
+    lower = (message or "").lower()
+    if parse_video_ordinal(message) is not None:
+        return False
+    # "play the second video" already excluded; bare media verbs on this/window/youtube
+    if re.search(r"\b(pause|unpause|resume)\b", lower):
+        return True
+    if re.search(r"\bplay\s+(this|it|again|the\s+video|video)\b", lower):
+        return True
+    if re.search(r"\b(play|pause)\s+(the\s+)?(youtube\s+)?video\b", lower):
+        return True
+    if re.search(r"\b(pause|play)\s+this\b", lower):
+        return True
+    if re.search(r"\b(play|pause)\b", lower) and re.search(
+        r"\b(youtube|chrome|browser|window|tab|watch)\b", lower
+    ):
+        return True
+    return False
+
+
+def _parse_pause_after_seconds(message: str) -> float | None:
+    """'pause after five seconds' / 'pause in 5 sec' → delay seconds."""
+    lower = (message or "").lower()
+    m = re.search(
+        r"(?:pause|stop)\s+(?:it\s+|this\s+)?(?:after|in)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s*(?:seconds?|secs?|s)?",
+        lower,
+    )
+    if not m:
+        return None
+    raw = m.group(1)
+    words = {
+        "one": 1,
+        "two": 2,
+        "three": 3,
+        "four": 4,
+        "five": 5,
+        "six": 6,
+        "seven": 7,
+        "eight": 8,
+        "nine": 9,
+        "ten": 10,
+    }
+    try:
+        sec = float(words.get(raw, raw))
+    except ValueError:
+        return None
+    return max(0.5, min(sec, 120.0))
+
+
+async def media_transport(message: str = "") -> dict[str, Any]:
+    """Focus existing Chrome/YouTube (maximize) and play/pause via media key + Space."""
+    from voxoryl.windows_ops import send_media_key
+
+    lower = (message or "").lower()
+    delay = _parse_pause_after_seconds(message)
+    want_play = bool(re.search(r"\b(play|unpause|resume)\b", lower)) and not bool(
+        re.search(r"\bpause\b", lower)
+    )
+    # Compound: play now, then pause after N seconds
+    compound_pause = delay is not None and bool(re.search(r"\bplay\b", lower))
+
+    # Media Session keys work without stealing/maximizing Chrome (no flicker).
+    # Only focus when we need Space fallback or the window is tiny.
+    focused = await asyncio.to_thread(
+        focus_window_by_title, "YouTube", "Chrome", "Google Chrome", maximize=False
+    )
+    if not focused.get("ok"):
+        # Still try system media key — often hits the playing YouTube tab
+        media_only = await asyncio.to_thread(send_media_key, "play_pause")
+        if media_only.get("ok"):
+            learn("chrome", action="media_transport", detail=f"media_key_no_window {lower[:60]}", ok=True)
+            return {
+                "ok": True,
+                "method": "media_key_only",
+                "speak": "",
+                "action_only": True,
+                "fast": True,
+                "llm_calls": 0,
+                "vl_calls": 0,
+            }
+        return {
+            "ok": False,
+            "speak": "I couldn't find a Chrome or YouTube window to control.",
+            "action_only": True,
+        }
+    # Maximize only if the window is still a small tile
+    if int(focused.get("area") or 0) < 800_000:
+        from voxoryl.windows_ops import maximize_foreground_window
+
+        await asyncio.to_thread(
+            focus_window_by_title, "YouTube", "Chrome", "Google Chrome", maximize=True
+        )
+        await asyncio.to_thread(maximize_foreground_window)
+    await asyncio.sleep(0.08)
+
+    async def _toggle_once(tag: str) -> dict[str, Any]:
+        # One toggle only — stacking media+Space+k would flip 3× and cancel out.
+        # Prefer the system Media Session key (Chrome/YouTube registers it).
+        media = await asyncio.to_thread(send_media_key, "play_pause")
+        if media.get("ok"):
+            return {"ok": True, "tag": tag, "method": "media_key", "media": media}
+        # Fallback: click player chrome (focus) then a single Space
+        try:
+            import pyautogui
+
+            sw, sh = pyautogui.size()
+            pyautogui.click(int(sw * 0.45), int(sh * 0.42))
+            await asyncio.sleep(0.08)
+        except Exception:
+            pass
+        space = await asyncio.to_thread(_hotkey, "space")
+        return {
+            "ok": bool(space.get("ok")),
+            "tag": tag,
+            "method": "space",
+            "media": media,
+            "space": space,
+        }
+
+    if compound_pause:
+        # Watch page is usually already playing — a first toggle would *pause* it.
+        # Ensure focus, wait N seconds, then a single pause toggle.
+        title = str(focused.get("title") or "").lower()
+        steps: list[dict[str, Any]] = []
+        if "youtube" not in title and "/watch" not in title:
+            # Not obviously on a player — nudge play once, then wait+pause
+            steps.append(await _toggle_once("play"))
+        await asyncio.sleep(float(delay or 5.0))
+        await asyncio.to_thread(
+            focus_window_by_title, "YouTube", "Chrome", "Google Chrome"
+        )
+        await asyncio.sleep(0.12)
+        steps.append(await _toggle_once("pause"))
+        ok = all(bool(s.get("ok")) for s in steps)
+        learn(
+            "chrome",
+            action="media_transport",
+            detail=f"pause_after_{delay}s {lower[:60]}",
+            ok=ok,
+        )
+        return {
+            "ok": ok,
+            "method": "pause_after_delay",
+            "delay_s": delay,
+            "focused": focused,
+            "steps": steps,
+            "speak": "" if ok else "Couldn't control play/pause on the video.",
+            "action_only": True,
+            "fast": True,
+            "llm_calls": 0,
+            "vl_calls": 0,
+        }
+
+    if delay is not None and not want_play:
+        await asyncio.sleep(float(delay))
+        await asyncio.to_thread(
+            focus_window_by_title, "YouTube", "Chrome", "Google Chrome"
+        )
+        await asyncio.sleep(0.12)
+
+    step = await _toggle_once("play" if want_play else "pause")
+    ok = bool(step.get("ok"))
+    learn("chrome", action="media_transport", detail=lower[:80], ok=ok)
+    return {
+        "ok": ok,
+        "method": "media_key_space_k",
+        "focused": focused,
+        "step": step,
+        "speak": "" if ok else "Couldn't send play/pause to the browser.",
+        "action_only": True,
+        "fast": True,
+        "llm_calls": 0,
+        "vl_calls": 0,
+    }
 
 
 def wants_play_or_pause_media(message: str) -> bool:
@@ -1577,9 +1765,24 @@ def instant_desktop_kind(message: str) -> str | None:
             "in the browser",
             "into chrome",
             "in chrome",
+            "already open",
+            "already opened",
+            "existing",
+            "that's open",
+            "thats open",
+            "that is open",
+            "on my screen",
+            "on the screen",
+            "reuse",
+            "same window",
+            "current window",
+            "current tab",
         )
     )
+    # "youtube in chrome" / bare "youtube" while browser is implied by screen talk
     if wants_yt and (openish or wants_browser):
+        return "youtube"
+    if wants_yt and re.search(r"\b(show|bring|focus|maximize|use)\b", lower):
         return "youtube"
     if wants_browser and openish:
         return "browser"
@@ -1587,28 +1790,65 @@ def instant_desktop_kind(message: str) -> str | None:
 
 
 async def run_instant_desktop_action(kind: str) -> dict[str, Any]:
-    """Open Chrome / YouTube once. Reuse an existing Chrome window whenever possible."""
-    from voxoryl.windows_ops import open_app as launch_app
+    """Open Chrome / YouTube in the *existing* maximized window whenever possible."""
+    from voxoryl.windows_ops import maximize_foreground_window, open_app as launch_app
     from voxoryl.wait_for import wait_for_navigation
 
     url = YOUTUBE_HOME if kind == "youtube" else None
-    focused = await asyncio.to_thread(focus_window_by_title, "Chrome", "Google Chrome", "YouTube")
-    if focused.get("ok") and url:
-        await asyncio.sleep(0.1)
-        await asyncio.to_thread(_hotkey, "ctrl", "l")
-        await asyncio.sleep(0.1)
-        await asyncio.to_thread(_paste, url, enter=True)
-        ready = await wait_for_navigation("youtube.com", timeout_ms=12_000, title_needle="youtube")
-        title = (await _foreground_window_title() or "").lower()
-        ok = bool(ready.get("ok")) or "youtube" in title
-        learn("chrome", action="instant_open", detail=f"omnibox {url} ok={ok}", ok=ok)
+    # Prefer an already-open YouTube/Chrome window — never spawn a tiny new frame first.
+    focused = await asyncio.to_thread(
+        focus_window_by_title, "YouTube", "Chrome", "Google Chrome"
+    )
+    if focused.get("ok"):
+        await asyncio.to_thread(maximize_foreground_window)
+        title = str(focused.get("title") or "").lower()
+        if url and "youtube" in title:
+            learn("chrome", action="instant_open", detail="already_youtube_maximized", ok=True)
+            return {
+                "ok": True,
+                "url": url,
+                "app": "chrome",
+                "method": "focus_existing_youtube",
+                "focused": focused,
+                "speak": "",
+                "action_only": True,
+                "fast": True,
+                "llm_calls": 0,
+                "vl_calls": 0,
+            }
+        if url:
+            await asyncio.sleep(0.12)
+            await asyncio.to_thread(_hotkey, "ctrl", "l")
+            await asyncio.sleep(0.1)
+            await asyncio.to_thread(_paste, url, enter=True)
+            ready = await wait_for_navigation(
+                "youtube.com", timeout_ms=10_000, title_needle="youtube"
+            )
+            title2 = (await _foreground_window_title() or "").lower()
+            ok = bool(ready.get("ok")) or "youtube" in title2
+            await asyncio.to_thread(maximize_foreground_window)
+            learn("chrome", action="instant_open", detail=f"omnibox {url} ok={ok}", ok=ok)
+            return {
+                "ok": ok,
+                "url": url,
+                "app": "chrome",
+                "method": "omnibox_existing",
+                "ready": ready,
+                "focused": focused,
+                "speak": "" if ok else "Couldn't open YouTube in the existing Chrome window.",
+                "action_only": True,
+                "fast": True,
+                "llm_calls": 0,
+                "vl_calls": 0,
+            }
+        # Browser-only: already focused + maximized
+        learn("chrome", action="instant_open", detail="focus_existing_chrome", ok=True)
         return {
-            "ok": ok,
-            "url": url,
+            "ok": True,
             "app": "chrome",
-            "method": "omnibox_existing",
-            "ready": ready,
-            "speak": "" if ok else "Couldn't open YouTube.",
+            "method": "focus_existing",
+            "focused": focused,
+            "speak": "",
             "action_only": True,
             "fast": True,
             "llm_calls": 0,
@@ -1617,12 +1857,16 @@ async def run_instant_desktop_action(kind: str) -> dict[str, Any]:
 
     launched = await asyncio.to_thread(launch_app, "chrome", extra_args=[url] if url else None)
     ok = bool(launched.get("ok"))
-    if ok and url:
-        await asyncio.sleep(0.8)
-        await asyncio.to_thread(focus_window_by_title, "Chrome", "Google Chrome", "YouTube")
-        ready = await wait_for_navigation("youtube.com", timeout_ms=10_000, title_needle="youtube")
-        title = (await _foreground_window_title() or "").lower()
-        ok = bool(ready.get("ok")) or "youtube" in title or ok
+    if ok:
+        await asyncio.sleep(0.9)
+        await asyncio.to_thread(focus_window_by_title, "YouTube", "Chrome", "Google Chrome")
+        await asyncio.to_thread(maximize_foreground_window)
+        if url:
+            ready = await wait_for_navigation(
+                "youtube.com", timeout_ms=10_000, title_needle="youtube"
+            )
+            title = (await _foreground_window_title() or "").lower()
+            ok = bool(ready.get("ok")) or "youtube" in title or ok
     learn("chrome", action="instant_open", detail=url or "browser", ok=ok)
     return {
         "ok": ok,

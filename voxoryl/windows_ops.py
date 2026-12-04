@@ -402,8 +402,152 @@ def _open_app_posix(key: str, *, extra_args: list[str] | None = None) -> dict[st
     }
 
 
-def focus_window_by_title(*needles: str) -> dict[str, Any]:
-    """Bring a visible window whose title contains any needle to the foreground."""
+def _win_force_foreground(hwnd: int, *, maximize: bool = True) -> bool:
+    """Bring hwnd forward without the restore→maximize flicker when already usable."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    SW_RESTORE = 9
+    SW_SHOW = 5
+    SW_MAXIMIZE = 3
+
+    try:
+        # Already foreground + maximized → do nothing (avoids Chrome white flash)
+        if int(user32.GetForegroundWindow()) == int(hwnd):
+            if maximize and not user32.IsZoomed(hwnd):
+                user32.ShowWindow(hwnd, SW_MAXIMIZE)
+            return True
+
+        minimized = bool(user32.IsIconic(hwnd))
+        if minimized:
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        else:
+            # Visible already — ShowWindow(SW_SHOW) is quieter than SW_RESTORE
+            user32.ShowWindow(hwnd, SW_SHOW)
+
+        if maximize and not user32.IsZoomed(hwnd):
+            user32.ShowWindow(hwnd, SW_MAXIMIZE)
+
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        if int(user32.GetForegroundWindow()) == int(hwnd):
+            return True
+
+        # AttachThreadInput — only when SetForegroundWindow was blocked
+        pid_fg = wintypes.DWORD()
+        pid_target = wintypes.DWORD()
+        fg = user32.GetForegroundWindow()
+        tid_fg = user32.GetWindowThreadProcessId(fg, ctypes.byref(pid_fg)) if fg else 0
+        tid_target = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_target))
+        tid_cur = kernel32.GetCurrentThreadId()
+        attached_fg = False
+        attached_cur = False
+        try:
+            if tid_fg and tid_fg != tid_cur:
+                attached_fg = bool(user32.AttachThreadInput(tid_cur, tid_fg, True))
+            if tid_target and tid_target != tid_cur and tid_target != tid_fg:
+                attached_cur = bool(user32.AttachThreadInput(tid_cur, tid_target, True))
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached_cur:
+                user32.AttachThreadInput(tid_cur, tid_target, False)
+            if attached_fg:
+                user32.AttachThreadInput(tid_cur, tid_fg, False)
+
+        # Last resort Alt pulse — causes a tiny flash; only if still not focused
+        if int(user32.GetForegroundWindow()) != int(hwnd):
+            VK_MENU = 0x12
+            user32.keybd_event(VK_MENU, 0, 0, 0)
+            user32.SetForegroundWindow(hwnd)
+            user32.keybd_event(VK_MENU, 0, 2, 0)
+        return int(user32.GetForegroundWindow()) == int(hwnd)
+    except Exception:
+        try:
+            user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+        return False
+
+
+def list_visible_windows(*, min_area: int = 20_000) -> list[dict[str, Any]]:
+    """Enumerate visible top-level windows (title, area, class) for screen-aware routing."""
+    import sys
+
+    if not sys.platform.startswith("win"):
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        found: list[dict[str, Any]] = []
+        z_counter = {"n": 0}
+
+        class RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long),
+                ("top", ctypes.c_long),
+                ("right", ctypes.c_long),
+                ("bottom", ctypes.c_long),
+            ]
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        def _enum(hwnd, _lparam):  # type: ignore[misc]
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            if user32.GetWindow(hwnd, 4):  # GW_OWNER — skip owned popups
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = (buf.value or "").strip()
+            if not title:
+                return True
+            cls = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cls, 256)
+            rc = RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                return True
+            w = max(0, int(rc.right - rc.left))
+            h = max(0, int(rc.bottom - rc.top))
+            area = w * h
+            if area < min_area:
+                return True
+            # EnumWindows is top→bottom Z-order; keep index for tie-breaks
+            z = z_counter["n"]
+            z_counter["n"] = z + 1
+            found.append(
+                {
+                    "hwnd": int(hwnd),
+                    "title": title,
+                    "class": cls.value or "",
+                    "area": area,
+                    "w": w,
+                    "h": h,
+                    "z": z,
+                }
+            )
+            return True
+
+        user32.EnumWindows(_enum, 0)
+        found.sort(key=lambda row: (int(row["area"]), -int(row.get("z") or 0)), reverse=True)
+        return found
+    except Exception:
+        return []
+
+
+def focus_window_by_title(*needles: str, maximize: bool = True) -> dict[str, Any]:
+    """Bring a matching window to the foreground.
+
+    Prefers YouTube-titled windows, then Chrome_WidgetWin_1 class matches, then the
+    largest area (skips tiny ghost frames). Maximizes by default so opens aren't
+    stuck quarter-screen.
+    """
     import sys
 
     needles_l = [n.lower().strip() for n in needles if n and str(n).strip()]
@@ -417,38 +561,104 @@ def focus_window_by_title(*needles: str) -> dict[str, Any]:
             "platform": sys.platform,
         }
     try:
-        import ctypes
-        from ctypes import wintypes
-
-        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-        found: list[int] = []
-
-        @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
-        def _enum(hwnd, _lparam):  # type: ignore[misc]
-            if not user32.IsWindowVisible(hwnd):
-                return True
-            length = user32.GetWindowTextLengthW(hwnd)
-            if length <= 0:
-                return True
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buf, length + 1)
-            title = (buf.value or "").lower()
-            if any(n in title for n in needles_l):
-                found.append(int(hwnd))
-                return False
-            return True
-
-        user32.EnumWindows(_enum, 0)
-        if not found:
+        want_chrome = any(n in {"chrome", "google chrome", "youtube"} for n in needles_l)
+        want_youtube = any(n == "youtube" for n in needles_l)
+        windows = list_visible_windows(min_area=20_000)
+        scored: list[tuple[int, int, str, int]] = []  # score, area, title, hwnd
+        for win in windows:
+            title = str(win.get("title") or "")
+            title_l = title.lower()
+            cls = str(win.get("class") or "")
+            area = int(win.get("area") or 0)
+            hwnd = int(win.get("hwnd") or 0)
+            z = int(win.get("z") or 9999)
+            title_hit = any(n in title_l for n in needles_l)
+            chrome_cls = cls == "Chrome_WidgetWin_1"
+            # Chrome's window class catches tabs whose title lacks the word "Chrome"
+            if not title_hit and not (want_chrome and chrome_cls):
+                continue
+            # Prefer real YouTube tabs over random Chrome (Grok/Cursor/etc.)
+            is_yt = ("youtube" in title_l) or title_l.endswith(" - youtube")
+            if want_youtube and chrome_cls and not is_yt and not title_hit:
+                # Keep as weak fallback only
+                pass
+            score = area
+            if is_yt:
+                score += 50_000_000
+            if title_hit:
+                score += 1_000_000
+            if chrome_cls:
+                score += 100_000
+            # Prefer top-of-Z-order when scores are close (lower z = more foreground)
+            score += max(0, 50_000 - z * 10)
+            scored.append((score, area, title_l, hwnd))
+        if not scored:
             return {"ok": False, "error": "window not found", "needles": needles_l}
-        hwnd = found[0]
-        # Restore if minimized, then foreground
-        SW_RESTORE = 9
-        user32.ShowWindow(hwnd, SW_RESTORE)
-        user32.SetForegroundWindow(hwnd)
-        return {"ok": True, "hwnd": hwnd, "needles": needles_l}
+        # If caller asked for YouTube and we have a YouTube-titled window, drop non-YT
+        if want_youtube:
+            yt_only = [row for row in scored if "youtube" in row[2]]
+            if yt_only:
+                scored = yt_only
+        scored.sort(key=lambda row: row[0], reverse=True)
+        hwnd = scored[0][3]
+        ok_fg = _win_force_foreground(hwnd, maximize=maximize)
+        return {
+            "ok": True,
+            "hwnd": hwnd,
+            "title": scored[0][2],
+            "area": scored[0][1],
+            "needles": needles_l,
+            "maximized": bool(maximize),
+            "foreground": bool(ok_fg),
+        }
     except Exception as exc:
         return {"ok": False, "error": str(exc), "needles": needles_l}
+
+
+def maximize_foreground_window() -> dict[str, Any]:
+    """Maximize the focused window (best-effort)."""
+    import sys
+
+    if not sys.platform.startswith("win"):
+        return {"ok": False, "error": "windows-only"}
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return {"ok": False, "error": "no foreground"}
+        user32.ShowWindow(hwnd, 3)
+        return {"ok": True, "hwnd": int(hwnd)}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def send_media_key(action: str = "play_pause") -> dict[str, Any]:
+    """Send VK_MEDIA_* keys (works with Chrome/YouTube Media Session)."""
+    import sys
+
+    if not sys.platform.startswith("win"):
+        return {"ok": False, "error": "windows-only"}
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        VK = {
+            "play_pause": 0xB3,
+            "play": 0xB3,
+            "pause": 0xB3,
+            "next": 0xB0,
+            "prev": 0xB1,
+            "stop": 0xB2,
+        }
+        vk = VK.get((action or "play_pause").lower().strip(), 0xB3)
+        KEYEVENTF_KEYUP = 0x0002
+        user32.keybd_event(vk, 0, 0, 0)
+        user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+        return {"ok": True, "vk": vk, "action": action}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def powertoys_status() -> dict[str, Any]:

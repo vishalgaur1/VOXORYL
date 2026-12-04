@@ -7,13 +7,29 @@ from typing import Any
 
 # Partial ASR may truncate; match early prefixes too.
 # Wake brand: Voxy / Voxoryl only.
-_L0_PREFIX = r"(?:(?:hey\s+)?(?:voxy|voxoryl)[,:]?\s+|ok(?:ay)?\s+(?:voxy|voxoryl)[,:]?\s+)?"
+_L0_PREFIX = r"(?:(?:hey\s+)?(?:voxy|voxi|voxie|voxoryl)[,:]?\s+|ok(?:ay)?\s+(?:voxy|voxi|voxoryl)[,:]?\s+)?"
 
 L0R_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("STOP", re.compile(rf"^\s*{_L0_PREFIX}(stop|halt|enough)\b", re.I)),
     ("CANCEL", re.compile(rf"^\s*{_L0_PREFIX}(cancel|abort|never\s*mind|nevermind)\b", re.I)),
-    ("PAUSE", re.compile(rf"^\s*{_L0_PREFIX}(pause|wait|hold\s*on)\b", re.I)),
-    ("RESUME", re.compile(rf"^\s*{_L0_PREFIX}(resume|continue|go\s*on)\b", re.I)),
+    # Agent-task pause (not YouTube) — keep distinct from media pause
+    ("PAUSE", re.compile(rf"^\s*{_L0_PREFIX}(wait|hold\s*on|pause\s+(?:the\s+)?(?:task|agent|work))\b", re.I)),
+    ("RESUME", re.compile(rf"^\s*{_L0_PREFIX}(continue|go\s*on|resume\s+(?:the\s+)?(?:task|agent|work))\b", re.I)),
+    # YouTube / media transport — Space toggle after focusing browser
+    (
+        "MEDIA_PAUSE",
+        re.compile(
+            rf"^\s*{_L0_PREFIX}(pause(?:\s+(?:the\s+)?(?:video|youtube|it|this))?|stop\s+playing)\b",
+            re.I,
+        ),
+    ),
+    (
+        "MEDIA_PLAY",
+        re.compile(
+            rf"^\s*{_L0_PREFIX}(play(?:\s+(?:the\s+)?(?:video|youtube|it|this|again))?|unpause|resume(?:\s+(?:the\s+)?video)?)\b",
+            re.I,
+        ),
+    ),
     # System volume — must run before QUIET so "mute" isn't swallowed as TTS-cancel.
     ("VOL_MUTE", re.compile(rf"^\s*{_L0_PREFIX}(mute|unmute|toggle\s*mute)\b", re.I)),
     ("VOL_UP", re.compile(rf"^\s*{_L0_PREFIX}(volume\s*up|louder|turn\s*up\s*(?:the\s*)?volume)\b", re.I)),
@@ -37,11 +53,16 @@ L0R_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 def match_l0r(text: str, *, partial: bool = False) -> str | None:
     """Return command id or None. Works on partial transcripts for STOP/CANCEL/WAKE."""
-    t = (text or "").strip()
+    try:
+        from voxoryl.speech_normalizer import repair_wake_transcript
+
+        t = repair_wake_transcript(text or "")
+    except Exception:
+        t = (text or "").strip()
     if not t:
         return None
     if partial:
-        # Early wake: "hey voxy" / "hey vox"
+        # Early wake: "hey voxy" / "hey vox" / repaired "he walks you"
         if re.search(r"\bhey\s+(?:voxy|voxoryl)\b", t, re.I) or re.match(r"^\s*hey\s+vox", t, re.I):
             rest = re.sub(
                 r"^(?:hey\s+(?:voxy|voxoryl)|ok(?:ay)?\s+(?:voxy|voxoryl))\b[,:]?\s*",
@@ -74,6 +95,15 @@ def match_l0r(text: str, *, partial: bool = False) -> str | None:
 
                 if not wake_only(t):
                     continue
+            # "play the second video" is ordinal click — not Space toggle
+            if cmd in {"MEDIA_PLAY", "MEDIA_PAUSE"}:
+                try:
+                    from voxoryl.chrome_control import parse_video_ordinal
+
+                    if parse_video_ordinal(t) is not None:
+                        continue
+                except Exception:
+                    pass
             return cmd
     return None
 
@@ -111,6 +141,22 @@ async def execute_l0r(cmd: str) -> dict[str, Any]:
         state.set_task(phase="idle")
         await bus.emit("realtime", "l0r", {"cmd": cmd})
         return {"ok": True, "mode": "l0r", "cmd": cmd, "speak": "Resuming."}
+
+    if cmd in {"MEDIA_PAUSE", "MEDIA_PLAY"}:
+        import asyncio
+
+        from voxoryl.chrome_control import media_transport
+
+        out = await media_transport("pause" if cmd == "MEDIA_PAUSE" else "play")
+        await bus.emit("realtime", "l0r", {"cmd": cmd})
+        return {
+            "ok": bool(out.get("ok")),
+            "mode": "l0r",
+            "cmd": cmd,
+            "speak": "",
+            "action_only": True,
+            "result": out,
+        }
 
     if cmd == "QUIET":
         cm.cancel(Scope.TTS, reason="QUIET")

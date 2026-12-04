@@ -79,10 +79,11 @@ class Settings(BaseSettings):
     ollama_embed_model: str = "nomic-embed-text"
     searxng_url: str = ""
 
-    # Speech-to-text (accurate mic). Parakeet = Hex-style engine; whisper = fallback/Hindi
-    asr_backend: str = "auto"  # auto | parakeet | whisper
+    # Speech-to-text. auto → Groq Whisper (free/fast) when GROQ_API_KEY set, else Parakeet/local.
+    asr_backend: str = "auto"  # auto | groq | parakeet | whisper
     asr_model: str = "nemo-parakeet-tdt-0.6b-v3"
-    whisper_model: str = "base"  # fast local fallback (tiny/base); Parakeet is primary
+    whisper_model: str = "base"  # local fallback
+    groq_whisper_model: str = "whisper-large-v3-turbo"  # fast cloud STT via Groq
 
     # Optional SMTP for approved outreach sends
     smtp_host: str = ""

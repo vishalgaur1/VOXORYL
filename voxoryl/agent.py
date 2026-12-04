@@ -368,6 +368,14 @@ Rules:
 async def route_and_act(message: str, *, force_council: bool = False) -> dict[str, Any]:
     from voxoryl.diag_log import current_turn, error as diag_error, span, start_turn, step
 
+    # Repair ASR mangling (Hey Voxy →, Vox EES → yes, ютуб → youtube) before routing
+    try:
+        from voxoryl.speech_normalizer import repair_wake_transcript
+
+        message = repair_wake_transcript(message or "") or (message or "")
+    except Exception:
+        message = message or ""
+
     if not current_turn():
         start_turn(message, source="route_and_act")
     step("route", detail="force_council" if force_council else "normal")
@@ -400,8 +408,56 @@ async def route_and_act(message: str, *, force_council: bool = False) -> dict[st
 
     # Obvious open/launch/navigate — apps start before any router or cloud model.
     if not force_council:
-        from voxoryl.chrome_control import instant_desktop_kind, run_instant_desktop_action
+        from voxoryl.chrome_control import (
+            instant_desktop_kind,
+            media_transport,
+            run_instant_desktop_action,
+            wants_media_transport,
+        )
         from voxoryl.windows_ops import detect_app_name, is_open_app_request, open_app
+
+        # Play/pause the focused YouTube/Chrome video — never ask the LLM to "try tools"
+        if wants_media_transport(message):
+            step("media_transport")
+            out = await media_transport(message)
+            ok = bool(out.get("ok"))
+            return await _finish_turn(
+                message,
+                {
+                    "ok": ok,
+                    "mode": "pipeline",
+                    "pipeline": "media",
+                    "speak": "" if ok else str(out.get("speak") or "Couldn't control media."),
+                    "action_only": ok,
+                    "llm_calls": 0,
+                    "vl_calls": 0,
+                    "tools": [{"tool": "chrome", "result": out}],
+                    "knowledge": None,
+                    "retrieved": [],
+                    "council": None,
+                },
+            )
+
+        # Bare yes / yeah after ASR repair — don't burn 30s on the LLM
+        _ack = (message or "").strip().lower()
+        if _ack in {"yes", "yeah", "yep", "ya", "ok", "okay", "sure", "yup"}:
+            step("ack_yes")
+            return await _finish_turn(
+                message,
+                {
+                    "ok": True,
+                    "mode": "pipeline",
+                    "pipeline": "ack",
+                    "speak": "Okay.",
+                    "action_only": False,
+                    "llm_calls": 0,
+                    "vl_calls": 0,
+                    "tools": [],
+                    "knowledge": None,
+                    "retrieved": [],
+                    "council": None,
+                },
+            )
 
         fast_kind = instant_desktop_kind(message)
         if fast_kind:
